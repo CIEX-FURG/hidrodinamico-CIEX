@@ -17,6 +17,7 @@ import SouthEastIcon from "@mui/icons-material/SouthEast";
 import ChangeHistoryIcon from "@mui/icons-material/ChangeHistory";
 import ChevronLeftIcon from "@mui/icons-material/ChevronLeft";
 import ChevronRightIcon from "@mui/icons-material/ChevronRight";
+import ScienceIcon from "@mui/icons-material/Science";
 
 import { IconeSeta } from "./LegendaMapa";
 import {
@@ -25,7 +26,11 @@ import {
   COR_SETA,
   FUNDO_AMOSTRA_SETA,
   CENARIOS,
-  ehCenario
+  FONTE_EXPERIMENTAL,
+  MODELOS_EXPERIMENTAIS,
+  buscarModelo,
+  ehCenario,
+  ehExperimental
 } from "./layers/camadas";
 
 export const LARGURA_PAINEL = 288;
@@ -93,8 +98,9 @@ function BotaoAba({ ativo, onClick, children, ...props }) {
       {...props}
       sx={{
         py: 0.9,
+        px: 0.5,
         borderRadius: 1.5,
-        fontSize: "0.8rem",
+        fontSize: "0.75rem",
         fontWeight: 600,
         fontFamily: fonteTema,
         color: ativo ? COR.texto : COR.textoSuave,
@@ -113,13 +119,15 @@ function SeletorFonte({ fonteDados, setFonteDados }) {
   // A lista abre ao clicar em "Cenários"; os dados só mudam ao escolher um cenário
   const [listaAberta, setListaAberta] = useState(cenarioAtivo);
   const abaCenarios = listaAberta || cenarioAtivo;
+  const abaExperimental = !abaCenarios && fonteDados === FONTE_EXPERIMENTAL;
+  const abaPrevisao = !abaCenarios && !abaExperimental;
 
   return (
     <>
       <Box
         sx={{
           display: "grid",
-          gridTemplateColumns: "1fr 1fr",
+          gridTemplateColumns: "repeat(3, 1fr)",
           gap: 0.5,
           p: 0.5,
           borderRadius: 2,
@@ -127,8 +135,8 @@ function SeletorFonte({ fonteDados, setFonteDados }) {
         }}
       >
         <BotaoAba
-          ativo={!abaCenarios}
-          aria-pressed={!abaCenarios}
+          ativo={abaPrevisao}
+          aria-pressed={abaPrevisao}
           onClick={() => {
             setListaAberta(false);
             setFonteDados("previsao");
@@ -142,6 +150,16 @@ function SeletorFonte({ fonteDados, setFonteDados }) {
           onClick={() => setListaAberta(true)}
         >
           Cenários
+        </BotaoAba>
+        <BotaoAba
+          ativo={abaExperimental}
+          aria-pressed={abaExperimental}
+          onClick={() => {
+            setListaAberta(false);
+            setFonteDados(FONTE_EXPERIMENTAL);
+          }}
+        >
+          Experimental
         </BotaoAba>
       </Box>
 
@@ -263,6 +281,85 @@ function OpcaoBase({ camada, ativo, onClick, desabilitado }) {
   );
 }
 
+// Modelo experimental: seleção única. Indisponível = listado, mas não selecionável
+function OpcaoModelo({ modelo, ativo, onClick }) {
+  const indisponivel = !modelo.disponivel;
+  const botao = (
+    <ButtonBase
+      role="radio"
+      aria-checked={ativo}
+      aria-disabled={indisponivel}
+      disabled={indisponivel}
+      onClick={onClick}
+      sx={{
+        width: "100%",
+        display: "flex",
+        alignItems: "center",
+        gap: 1.5,
+        p: 1,
+        mb: 0.75,
+        borderRadius: 2,
+        textAlign: "left",
+        fontFamily: fonteTema,
+        border: `1px solid ${ativo ? COR.selecionadoBorda : COR.borda}`,
+        backgroundColor: ativo ? COR.selecionado : COR.superficie,
+        opacity: indisponivel ? 0.4 : 1,
+        transition: "all 0.2s",
+        "&:hover": {
+          backgroundColor: ativo ? COR.selecionado : "rgba(255, 255, 255, 0.08)"
+        }
+      }}
+    >
+      <Box
+        sx={{
+          width: 32,
+          height: 32,
+          flexShrink: 0,
+          display: "grid",
+          placeItems: "center",
+          borderRadius: 1.5,
+          color: COR.texto,
+          backgroundColor: ativo ? COR.selecionadoIcone : "rgba(255, 255, 255, 0.06)"
+        }}
+      >
+        <ScienceIcon sx={{ fontSize: 18 }} />
+      </Box>
+
+      <Box sx={{ flex: 1, minWidth: 0 }}>
+        <Typography sx={{ fontSize: "0.88rem", fontWeight: 600, color: COR.texto }}>
+          {modelo.rotulo}
+        </Typography>
+        {indisponivel && (
+          <Typography sx={{ fontSize: "0.7rem", color: COR.textoSuave }}>Indisponível</Typography>
+        )}
+      </Box>
+
+      <Box
+        sx={{
+          width: 16,
+          height: 16,
+          flexShrink: 0,
+          borderRadius: "50%",
+          border: `2px solid ${ativo ? COR.indicador : "#4b5563"}`,
+          display: "grid",
+          placeItems: "center"
+        }}
+      >
+        {ativo && <Box sx={{ width: 6, height: 6, borderRadius: "50%", backgroundColor: COR.indicador }} />}
+      </Box>
+    </ButtonBase>
+  );
+
+  return indisponivel ? (
+    <Tooltip title="Modelo temporariamente indisponível" placement="right" arrow>
+      {/* span: o Tooltip precisa de um elemento habilitado para funcionar */}
+      <span style={{ display: "block" }}>{botao}</span>
+    </Tooltip>
+  ) : (
+    botao
+  );
+}
+
 function LinhaSwitch({ rotulo, amostra, ativo, onChange }) {
   return (
     <Box
@@ -339,8 +436,27 @@ function BotaoTrilho({ titulo, ativo, onClick, children, desabilitado }) {
   );
 }
 
-function Trilho({ setOpen, camadaBase, alternarBase, vetores, setVetor, cenario }) {
+function Trilho({ setOpen, camadaBase, alternarBase, vetores, setVetor, cenario, modeloExperimental }) {
   const separador = <Box sx={{ width: 28, height: "1px", my: 1, backgroundColor: COR.borda }} />;
+
+  // Experimental: só um atalho para o painel, indicando o modelo em uso
+  if (modeloExperimental !== undefined) {
+    return (
+      <Box sx={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 0.5, pt: 1.5 }}>
+        <BotaoTrilho titulo="Abrir painel de camadas" onClick={() => setOpen(true)}>
+          <ChevronRightIcon />
+        </BotaoTrilho>
+        {separador}
+        <BotaoTrilho
+          titulo={`Modelo experimental: ${buscarModelo(modeloExperimental)?.rotulo ?? "nenhum"}`}
+          ativo
+          onClick={() => setOpen(true)}
+        >
+          <ScienceIcon fontSize="small" />
+        </BotaoTrilho>
+      </Box>
+    );
+  }
 
   return (
     <Box sx={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 0.5, pt: 1.5 }}>
@@ -393,7 +509,9 @@ export default function PainelControle({
   vetores,
   setVetores,
   mostrarMalha,
-  setMostrarMalha
+  setMostrarMalha,
+  modeloExperimental,
+  setModeloExperimental
 }) {
   const theme = useTheme();
   const isMobile = useMediaQuery(theme.breakpoints.down("sm"));
@@ -401,6 +519,7 @@ export default function PainelControle({
   const expandido = isMobile || open;
   const largura = expandido ? LARGURA_PAINEL : LARGURA_TRILHO;
   const cenario = ehCenario(fonteDados);
+  const experimental = ehExperimental(fonteDados);
 
   // Só uma camada base por vez: escolher outra desativa a anterior
   const alternarBase = (id) => setCamadaBase(id);
@@ -427,6 +546,22 @@ export default function PainelControle({
         <SeletorFonte fonteDados={fonteDados} setFonteDados={setFonteDados} />
       </Secao>
 
+      {experimental ? (
+        // Modelos experimentais só têm nível: a lista de variáveis dá lugar aos modelos
+        <Secao titulo="Modelos">
+          <Box role="radiogroup" aria-label="Modelos experimentais">
+            {MODELOS_EXPERIMENTAIS.map((m) => (
+              <OpcaoModelo
+                key={m.id}
+                modelo={m}
+                ativo={m.disponivel && modeloExperimental === m.id}
+                onClick={() => setModeloExperimental(m.id)}
+              />
+            ))}
+          </Box>
+        </Secao>
+      ) : (
+      <>
       <Secao titulo="Camada base">
         <Box role="radiogroup" aria-label="Camada base">
           {CAMADAS_BASE.map((c) => (
@@ -463,6 +598,8 @@ export default function PainelControle({
           onChange={setMostrarMalha}
         />
       </Box>
+      </>
+      )}
     </>
   );
 
@@ -522,6 +659,7 @@ export default function PainelControle({
             vetores={vetores}
             setVetor={setVetor}
             cenario={cenario}
+            {...(experimental ? { modeloExperimental } : {})}
           />
         )}
       </Drawer>

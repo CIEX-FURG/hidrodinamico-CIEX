@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import MainLayout from "./layout/MainLayout";
-import { ehCenario } from "./components/layers/camadas";
+import { ehCenario, MODELO_EXPERIMENTAL_PADRAO } from "./components/layers/camadas";
 import Modal from "react-modal";
 import "./components/Modal.css";
 import MapView from "./components/MapView";
@@ -18,6 +18,8 @@ function App() {
   const [timeStep, setTimeStep] = useState(0);
   const [painelAberto, setPainelAberto] = useState(true);
   const [fonteDados, setFonteDados] = useState("previsao");
+  // Modelo exibido nos gráficos de nível quando a fonte é "experimental"
+  const [modeloExperimental, setModeloExperimental] = useState(MODELO_EXPERIMENTAL_PADRAO);
 
   // Gráficos abertos (nível ou vazão). No máximo dois: um fixado no canto
   // superior esquerdo e um ancorado no ponto do mapa.
@@ -144,7 +146,9 @@ function App() {
           vetores,
           setVetores: alterarVetores,
           mostrarMalha,
-          setMostrarMalha: alternarMalha
+          setMostrarMalha: alternarMalha,
+          modeloExperimental,
+          setModeloExperimental
         }}
       >
         {/* DASHBOARD HIDRODINÂMICO */}
@@ -162,6 +166,7 @@ function App() {
                 camadaBase={camadaBase}
                 vetores={vetores}
                 mostrarMalha={mostrarMalha}
+                modeloExperimental={modeloExperimental}
               />
             </div>
           </div>

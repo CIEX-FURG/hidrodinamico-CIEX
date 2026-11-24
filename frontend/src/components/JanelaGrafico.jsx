@@ -1,8 +1,10 @@
 import { useState, useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
-import { Download, Pin, X } from "lucide-react";
-import PainelGraficoNivel from "./PainelGraficoNivel";
+import { Download, Maximize2, Pin, X } from "lucide-react";
+import PainelGraficoNivel, { ConteudoDispersao } from "./PainelGraficoNivel";
+import ModalCentral, { BotaoFecharModal } from "./ModalCentral";
 import LineChartVazao from "./LineChartVazao";
+import { buscarModelo } from "./layers/camadas";
 
 // Tamanho das janelas no desktop, por tipo de gráfico
 const TAMANHO = {
@@ -75,9 +77,28 @@ function usePixelDoPonto(mapRef, ponto, ativo) {
  * - posicao "ancorada": acompanha o ponto no mapa (padrão)
  * - posicao "canto": fixada no canto superior esquerdo ("Fixar na tela")
  */
-export default function JanelaGrafico({ grafico, posicao, onFechar, onFixar, mapRef, isMobile, empilhamento }) {
+export default function JanelaGrafico({
+  grafico,
+  posicao,
+  onFechar,
+  onFixar,
+  mapRef,
+  isMobile,
+  empilhamento,
+  modeloExperimental = null
+}) {
   const graficoRef = useRef(null);
   const { tipo, ponto } = grafico;
+
+  // Card central (só um por vez): { tipo: "expandido" } ou { tipo: "dispersao", metricas }.
+  // "modalAberto" é separado para o conteúdo continuar visível na animação de fechamento.
+  const [modal, setModal] = useState(null);
+  const [modalAberto, setModalAberto] = useState(false);
+  const abrirModal = (novo) => {
+    setModal(novo);
+    setModalAberto(true);
+  };
+  const fecharModal = () => setModalAberto(false);
   const ancorada = posicao === "ancorada";
   const pixel = usePixelDoPonto(mapRef, ponto, ancorada && !isMobile);
 
@@ -102,21 +123,67 @@ export default function JanelaGrafico({ grafico, posicao, onFechar, onFixar, map
       >
         <Download size={tamanhoIcone} />
       </BotaoJanela>
+      {nivel && (
+        <BotaoJanela
+          onClick={() => abrirModal({ tipo: "expandido" })}
+          titulo="Expandir"
+          cor={corBotoes}
+          tamanho={tamanhoBotao}
+        >
+          <Maximize2 size={tamanhoIcone} />
+        </BotaoJanela>
+      )}
       <BotaoJanela onClick={onFechar} titulo="Fechar" cor={corBotoes} tamanho={tamanhoBotao}>
         <X size={tamanhoIcone} />
       </BotaoJanela>
     </div>
   );
 
+  const tituloNivel = modeloExperimental
+    ? `Previsão de Nível · Experimental (${buscarModelo(modeloExperimental)?.rotulo ?? modeloExperimental})`
+    : "Previsão de Nível";
+  // Mesmas props nos dois painéis (card e expandido): mesma estação e modelo
+  const propsPainelNivel = {
+    estacaoSelecionada: ponto,
+    titulo: tituloNivel,
+    modeloExperimental,
+    alturaGrafico: isMobile ? 205 : 250,
+    isMobile,
+    // Dentro do expandido, substitui o card central em vez de empilhar
+    onAbrirDispersao: (metricas) => abrirModal({ tipo: "dispersao", metricas })
+  };
+
+  // Card central: expandido ou medidas de dispersão (nunca os dois)
+  const cardCentral = nivel && modal && (
+    <ModalCentral
+      aberto={modalAberto}
+      onFechar={fecharModal}
+      chaveConteudo={modal.tipo}
+      rotulo={`${modal.tipo === "dispersao" ? "Medidas de dispersão" : "Nível"} - ${ponto.nome}`}
+    >
+      <div className="modal-central__corpo">
+        {modal.tipo === "expandido" ? (
+          // Mesma altura de gráfico do card (alturaGrafico); o card central
+          // só dá mais largura e espaço para a tabela e o histórico
+          <PainelGraficoNivel {...propsPainelNivel} acoes={<BotaoFecharModal onClick={fecharModal} />} />
+        ) : (
+          <ConteudoDispersao
+            estacao={ponto}
+            titulo={tituloNivel}
+            metricas={modal.metricas}
+            isMobile={isMobile}
+            onFechar={fecharModal}
+          />
+        )}
+      </div>
+    </ModalCentral>
+  );
+
   const conteudo = nivel ? (
-    <PainelGraficoNivel
-      ref={graficoRef}
-      estacaoSelecionada={ponto}
-      titulo="Previsão de Nível"
-      alturaGrafico={isMobile ? 205 : 250}
-      isMobile={isMobile}
-      acoes={botoes}
-    />
+    <>
+      <PainelGraficoNivel ref={graficoRef} {...propsPainelNivel} acoes={botoes} />
+      {cardCentral}
+    </>
   ) : (
     <>
       <div style={{ position: "absolute", top: isMobile ? 10 : 18, right: isMobile ? 10 : 18, zIndex: 1000 }}>

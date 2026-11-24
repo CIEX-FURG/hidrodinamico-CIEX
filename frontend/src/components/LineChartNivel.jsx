@@ -10,11 +10,17 @@ import {
   ResponsiveContainer,
   Legend,
   Label,
+  ReferenceArea,
 } from "recharts";
 
 import * as htmlToImage from "html-to-image";
 import useMediaQuery from "@mui/material/useMediaQuery";
 import { useTheme } from "@mui/material/styles";
+import {
+  ARQUIVO_EXPERIMENTAL_POR_ID,
+  PASTA_EXPERIMENTAL,
+  buscarModelo,
+} from "./layers/camadas";
 
 // =====================================================================
 // CONSTANTES / MAPAS DE CONFIGURAÇÃO DAS ESTAÇÕES
@@ -50,6 +56,12 @@ const COTA_INUNDACAO_POR_ID = {
   5: 280, // Itapuã
 };
 
+// Cota de atenção (cm) por ID de estação: início da faixa amarela, que vai
+// até a cota de inundação (visão "medidas de dispersão e detalhes")
+const COTA_ATENCAO_POR_ID = {
+  2: 137, // S_Lourenco
+};
+
 // Estações que não devem plotar a linha da cota de inundação no gráfico
 const ESTACOES_LINHA_COTA_OCULTA = [2, 3, 5, 6, 7, 8, 9, 10, 11, 12];
 
@@ -66,6 +78,53 @@ function lerCsvPrevisao(texto) {
     .map((linha) => linha.split(","))
     .map((c) => ({ data: c[iData], valor: c[iValor] === "" ? null : Number(c[iValor]) }));
 }
+
+// CSV experimental (timestamp,rodada_tag,config_covariavel,preditor,previsto,observado,diferenca).
+// Filtra o modelo pela coluna "preditor"; "previsto" já está em cm. As rodadas
+// (a cada 12 h, horizonte de 24 h) se sobrepõem: em cada horário vale a rodada
+// mais recente. O observado também vem da planilha (igual para todos os
+// modelos e rodadas). Retorna a série prevista, a observada e a tag da
+// rodada mais recente.
+function lerCsvExperimental(texto, modelo) {
+  const [cabecalho, ...linhas] = texto.trim().split(/\r?\n/);
+  const colunas = cabecalho.split(",");
+  const i = (nome) => colunas.indexOf(nome);
+  const [iData, iRodada, iPreditor, iPrevisto, iObservado] = [
+    i("timestamp"),
+    i("rodada_tag"),
+    i("preditor"),
+    i("previsto"),
+    i("observado"),
+  ];
+
+  const porHorario = {};
+  const observadoPorHorario = {};
+  let ultimaRodada = null;
+  for (const linha of linhas) {
+    const c = linha.split(",");
+    if (c[iObservado] !== undefined && c[iObservado] !== "" && !(c[iData] in observadoPorHorario)) {
+      observadoPorHorario[c[iData]] = { data: c[iData], valor: Number(c[iObservado]) };
+    }
+    if (c[iPreditor] !== modelo || c[iPrevisto] === "") continue;
+    const rodada = c[iRodada];
+    if (!ultimaRodada || rodada > ultimaRodada) ultimaRodada = rodada;
+    const atual = porHorario[c[iData]];
+    if (!atual || rodada > atual.rodada) {
+      porHorario[c[iData]] = { data: c[iData], valor: Number(c[iPrevisto]), rodada };
+    }
+  }
+  return {
+    serie: Object.values(porHorario),
+    observado: Object.values(observadoPorHorario).sort((a, b) => (a.data < b.data ? -1 : 1)),
+    ultimaRodada,
+  };
+}
+
+// "20261116T054342" → "2026-11-16T05:43" (formato aceito por formatarAtualizacao)
+const rodadaParaData = (tag) =>
+  /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})/.test(tag ?? "")
+    ? tag.replace(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2}).*/, "$1-$2-$3T$4:$5")
+    : null;
 
 const MESES = ["jan.", "fev.", "mar.", "abr.", "mai.", "jun.", "jul.", "ago.", "set.", "out.", "nov.", "dez."];
 
@@ -87,6 +146,20 @@ export const caminhoHistorico = (nomeSensor, dataRef) => {
   return `/data/historico/${referencia}/time_series_${nomeSensor}_${referencia}.csv`;
 };
 
+// Valores exibidos na visão detalhada: 1 casa decimal, vírgula como separador.
+// sinal: força "+" nos positivos (ex.: offset)
+export const formatarDecimal = (v, sinal = false) =>
+  `${sinal && v >= 0 ? "+" : ""}${Number(v).toLocaleString("pt-BR", {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1,
+  })}`;
+
+// Cores das áreas de cota (visão detalhada)
+const COR_AREA_NORMAL = "#2e7d32";
+const COR_AREA_ATENCAO = "#FBC02D";
+const COR_AREA_COTA = "#d32f2f";
+const OPACIDADE_AREA_COTA = 0.15;
+
 export { SENSOR_POR_ID };
 
 /**
@@ -97,16 +170,24 @@ export { SENSOR_POR_ID };
  *   no PNG baixado ele é desenhado sobre a imagem
  * - onDados: recebe a série unificada (previsão + observado) ao carregar
  * - onAtualizadoEm: recebe a data da última atualização, já formatada
+ * - onMetricas: recebe as métricas da estação em correcao_niveis.json
+ *   (null se não houver, ou nas previsões do histórico/experimentais)
+ * - detalhado: visão de medidas de dispersão — acrescenta o modelo sem
+ *   correção do offset, troca a faixa de erro pela de ±RMSE e desenha as
+ *   áreas de cota (normal / inundação) no fundo
  */
 const ChartNivel = forwardRef(function ChartNivel(
   {
     estacaoSelecionada,
     titulo,
     dataHistorico = null,
+    modeloExperimental = null,
     compacto = false,
     ocultarCabecalho = false,
     onDados,
-    onAtualizadoEm
+    onAtualizadoEm,
+    onMetricas,
+    detalhado = false
   },
   ref
 ) {
@@ -119,10 +200,21 @@ const ChartNivel = forwardRef(function ChartNivel(
   const [erroMedio, setErroMedio] = useState(null);
   const [semPrevisao, setSemPrevisao] = useState(false);
   const [atualizadoEm, setAtualizadoEm] = useState(null);
+  const [offset, setOffset] = useState(null);
 
   const cotaInundacao = COTA_INUNDACAO_POR_ID[estacaoSelecionada.id] ?? null;
+  // Só vale se estiver abaixo da cota de inundação
+  const cotaAtencao =
+    cotaInundacao !== null && COTA_ATENCAO_POR_ID[estacaoSelecionada.id] < cotaInundacao
+      ? COTA_ATENCAO_POR_ID[estacaoSelecionada.id]
+      : null;
+  // Fim da faixa verde: cota de atenção, se houver; senão, a de inundação
+  const limiteNormal = cotaAtencao ?? cotaInundacao;
   const ocultarLinhaCota = ESTACOES_LINHA_COTA_OCULTA.includes(estacaoSelecionada.id);
   const isDefesaCivil = ESTACOES_DEFESA_CIVIL.includes(estacaoSelecionada.id);
+  const rotuloPrevisao = modeloExperimental
+    ? `Previsão - ${buscarModelo(modeloExperimental)?.rotulo ?? modeloExperimental}`
+    : "Previsão";
   const LIMIAR_GAP_OBSERVADO_MS = 2 * 60 * 60 * 1000; // 2 horas
 
   // ---------------------------------------------------------------------
@@ -186,7 +278,11 @@ const ChartNivel = forwardRef(function ChartNivel(
         item.observado,
         item.observadoHidrosens,
         item.previsao,
-        ocultarLinhaCota ? null : item.cotaInundacao,
+        // Na visão detalhada a cota vira área de fundo e não entra na escala;
+        // entram o modelo sem correção e a faixa de ±RMSE
+        ...(detalhado
+          ? [item.previsaoSemCorrecao, item.previsaoMin, item.previsaoMax]
+          : [ocultarLinhaCota ? null : item.cotaInundacao]),
       ])
       .filter((v) => v !== null && v !== undefined);
 
@@ -328,7 +424,29 @@ const ChartNivel = forwardRef(function ChartNivel(
     setLoading(true);
     setSemPrevisao(false);
 
-    const carregarPrevisao = dataHistorico
+    // Modo experimental: previsão do modelo escolhido, a partir do CSV da estação
+    const arquivoExperimental = modeloExperimental
+      ? ARQUIVO_EXPERIMENTAL_POR_ID[estacaoSelecionada.id]
+      : null;
+    let rodadaExperimental = null;
+    let observadoExperimental = [];
+
+    const carregarPrevisao = modeloExperimental
+      ? (arquivoExperimental
+          ? fetch(`${PASTA_EXPERIMENTAL}/${arquivoExperimental}`).then((res) => {
+              if (!res.ok) throw new Error("Previsão experimental não encontrada");
+              return res.text();
+            })
+          : Promise.reject(new Error("Estação sem previsão experimental"))
+        )
+          .then((texto) => {
+            const { serie, observado, ultimaRodada } = lerCsvExperimental(texto, modeloExperimental);
+            rodadaExperimental = ultimaRodada;
+            observadoExperimental = observado;
+            return serie.length ? serie : null;
+          })
+          .catch(() => null)
+      : dataHistorico
       ? fetch(caminhoHistorico(nomeSensor, dataHistorico))
           .then((res) => {
             if (!res.ok) throw new Error("Previsão do histórico não encontrada");
@@ -341,9 +459,12 @@ const ChartNivel = forwardRef(function ChartNivel(
           .catch(() => []);
 
     Promise.all([
-      fetch(`/data/observado_sensor_${nomeSensor}.json`)
-        .then((res) => res.json())
-        .catch(() => []),
+      // No modo experimental o observado vem da própria planilha (ver abaixo)
+      modeloExperimental
+        ? Promise.resolve([])
+        : fetch(`/data/observado_sensor_${nomeSensor}.json`)
+            .then((res) => res.json())
+            .catch(() => []),
       carregarPrevisao,
       fetch(`/data/correcao_niveis.json`)
         .then((res) => res.json())
@@ -356,6 +477,11 @@ const ChartNivel = forwardRef(function ChartNivel(
         : Promise.resolve([]),
     ])
       .then(([jsonObservado, jsonPrevisao, jsonCorrecao, jsonHidrosens]) => {
+        // Métricas de validação: só valem para a previsão atual do TELEMAC
+        const metricas =
+          dataHistorico || modeloExperimental ? null : jsonCorrecao[nomeSensor] ?? null;
+        onMetricas?.(metricas);
+
         if (jsonPrevisao === null) {
           setSemPrevisao(true);
           setData([]);
@@ -367,13 +493,24 @@ const ChartNivel = forwardRef(function ChartNivel(
         const mapaAgrupado = {};
 
         // --- Data da última atualização (não se aplica às previsões do histórico) ---
-        const atualizacao = dataHistorico ? null : formatarAtualizacao(jsonCorrecao.gerado_em);
+        // No modo experimental, usa a rodada mais recente do modelo
+        const atualizacao = modeloExperimental
+          ? formatarAtualizacao(rodadaParaData(rodadaExperimental))
+          : dataHistorico
+          ? null
+          : formatarAtualizacao(jsonCorrecao.gerado_em);
         setAtualizadoEm(atualizacao);
         onAtualizadoEm?.(atualizacao);
 
         // --- Erro médio de correção (usado na faixa de erro e no tooltip) ---
-        // Não é exibido nas previsões do histórico
-        const erro = dataHistorico ? null : jsonCorrecao[nomeSensor]?.mae_corrigido_cm;
+        // Não é exibido nas previsões do histórico nem nas experimentais.
+        // Na visão detalhada a faixa é de ±RMSE.
+        const erro = detalhado ? metricas?.rmse_cm : metricas?.mae_corrigido_cm;
+
+        // Offset do modelo (visão detalhada): desloca a série corrigida
+        const offsetModelo =
+          detalhado && typeof metricas?.offset_cm === "number" ? metricas.offset_cm : null;
+        setOffset(offsetModelo);
 
         if (erro !== undefined && erro !== null) {
           setErroMedio(Number(erro.toFixed(2)));
@@ -393,7 +530,9 @@ const ChartNivel = forwardRef(function ChartNivel(
         };
 
         // --- Insere os pontos observados (CIEX) no mapa agrupado por timestamp ---
-        jsonObservado.forEach((item) => {
+        // (no modo experimental, os da planilha do modelo)
+        const listaObservado = modeloExperimental ? observadoExperimental : jsonObservado;
+        listaObservado.forEach((item) => {
           const ts = obterTimestamp(item.data);
           if (!ts) return;
 
@@ -431,14 +570,16 @@ const ChartNivel = forwardRef(function ChartNivel(
           });
         }
 
-        // --- Insere os pontos de previsão (convertendo metros para centímetros) ---
+        // --- Insere os pontos de previsão (convertendo metros para centímetros;
+        //     a previsão experimental já vem em cm) ---
+        const fatorCm = modeloExperimental ? 1 : 100;
         jsonPrevisao.forEach((item) => {
           const ts = obterTimestamp(item.data);
           if (!ts) return;
 
           const valorEmCentimetros =
             item.valor !== null && item.valor !== undefined
-              ? Number((item.valor * 100).toFixed(1))
+              ? Number((item.valor * fatorCm).toFixed(1))
               : null;
 
           if (mapaAgrupado[ts]) {
@@ -468,6 +609,10 @@ const ChartNivel = forwardRef(function ChartNivel(
 
             return {
               ...item,
+              previsaoSemCorrecao:
+                temPrevisao && offsetModelo !== null
+                  ? Number((item.previsao + offsetModelo).toFixed(1))
+                  : null,
               previsaoMin,
               previsaoMax,
               faixaErro:
@@ -524,7 +669,7 @@ const ChartNivel = forwardRef(function ChartNivel(
         console.error("Erro geral na unificação das séries:", error);
         setLoading(false);
       });
-  }, [estacaoSelecionada, dataHistorico, onDados, onAtualizadoEm]);
+  }, [estacaoSelecionada, dataHistorico, modeloExperimental, detalhado, onDados, onAtualizadoEm, onMetricas]);
 
   // ---------------------------------------------------------------------
   // RENDER — estado de carregamento
@@ -560,7 +705,9 @@ const ChartNivel = forwardRef(function ChartNivel(
           fontWeight: "600",
         }}
       >
-        Previsão não encontrada para esta data.
+        {modeloExperimental
+          ? "Previsão experimental não encontrada para esta estação."
+          : "Previsão não encontrada para esta data."}
       </div>
     );
   }
@@ -715,7 +862,9 @@ const ChartNivel = forwardRef(function ChartNivel(
                       return (
                         <p key={p.dataKey} style={{ margin: 0, color: p.color }}>
                           {`${p.name}: ${
-                            valor !== null && valor !== undefined ? `${valor} cm` : "Ausente"
+                            valor !== null && valor !== undefined
+                              ? `${detalhado ? formatarDecimal(valor) : valor} cm`
+                              : "Ausente"
                           }`}
                         </p>
                       );
@@ -728,7 +877,11 @@ const ChartNivel = forwardRef(function ChartNivel(
                     )}
 
                     {erroMedio !== null && (
-                      <p style={{ margin: 0, color: "#999" }}>{`± ${erroMedio} cm de margem de erro`}</p>
+                      <p style={{ margin: 0, color: "#999" }}>
+                        {detalhado
+                          ? `± ${formatarDecimal(erroMedio)} cm (RMSE)`
+                          : `± ${erroMedio} cm de margem de erro`}
+                      </p>
                     )}
                   </div>
                 );
@@ -740,7 +893,7 @@ const ChartNivel = forwardRef(function ChartNivel(
               verticalAlign="top"
               content={() => {
                 const itens = [
-                  { label: "Previsão", color: "#2A3D59", shape: "circle" },
+                  { label: rotuloPrevisao, color: "#2A3D59", shape: "circle" },
                   {
                     label: isDefesaCivil ? "Observado - DC" : "Observado - CIEX",
                     color: isDefesaCivil ? "#F9A825" : "#ff7300",
@@ -749,10 +902,36 @@ const ChartNivel = forwardRef(function ChartNivel(
                   ...(usaHidrosens(estacaoSelecionada.id)
                     ? [{ label: "Observado - HidroSens UFPel", color: "#7B1FA2", shape: "circle" }]
                     : []),
-                  ...(erroMedio !== null
-                    ? [{ label: "Erro médio", color: "#808080", shape: "rect" }]
+                  ...(detalhado && offset !== null
+                    ? [
+                        {
+                          label: `Modelo sem correção (offset: ${formatarDecimal(offset, true)} cm)`,
+                          color: "#2A3D59",
+                          shape: "dash",
+                        },
+                      ]
                     : []),
-                  ...(cotaInundacao !== null
+                  ...(erroMedio !== null
+                    ? [
+                        {
+                          label: detalhado
+                            ? `Faixa de erro (RMSE: ±${formatarDecimal(erroMedio)} cm)`
+                            : "Erro médio",
+                          color: "#808080",
+                          shape: "rect",
+                        },
+                      ]
+                    : []),
+                  ...(detalhado && cotaInundacao !== null
+                    ? [
+                        { label: `Normal (até ${limiteNormal} cm)`, color: COR_AREA_NORMAL, shape: "area" },
+                        ...(cotaAtencao !== null
+                          ? [{ label: `Cota de atenção (${cotaAtencao} cm)`, color: COR_AREA_ATENCAO, shape: "area" }]
+                          : []),
+                        { label: `Cota de inundação (${cotaInundacao} cm)`, color: COR_AREA_COTA, shape: "area" },
+                      ]
+                    : []),
+                  ...(!detalhado && cotaInundacao !== null
                     ? [
                         {
                           label: `Cota de inundação (${cotaInundacao} cm)`,
@@ -787,15 +966,28 @@ const ChartNivel = forwardRef(function ChartNivel(
                           color: item.color,
                         }}
                       >
-                        <span
-                          style={{
-                            width: 10,
-                            height: 10,
-                            background: item.color,
-                            borderRadius: item.shape === "circle" ? "50%" : 2,
-                            display: "inline-block",
-                          }}
-                        />
+                        {item.shape === "dash" ? (
+                          <span
+                            style={{
+                              width: 16,
+                              borderTop: `2.5px dashed ${item.color}`,
+                              display: "inline-block",
+                            }}
+                          />
+                        ) : (
+                          <span
+                            style={{
+                              width: 10,
+                              height: 10,
+                              background: item.color,
+                              // áreas de cota: mesma transparência do gráfico, com contorno
+                              opacity: item.shape === "area" ? 0.35 : 1,
+                              outline: item.shape === "area" ? `1px solid ${item.color}` : "none",
+                              borderRadius: item.shape === "circle" ? "50%" : 2,
+                              display: "inline-block",
+                            }}
+                          />
+                        )}
                         {item.label}
                       </li>
                     ))}
@@ -803,6 +995,40 @@ const ChartNivel = forwardRef(function ChartNivel(
                 );
               }}
             />
+
+            {/* Áreas de cota (visão detalhada): desenhadas primeiro para ficarem
+                atrás das séries; ocupam todo o eixo X e não alteram a escala Y
+                (o domínio é fixo e a área vermelha vai até o topo dele) */}
+            {detalhado && cotaInundacao !== null && (
+              <ReferenceArea
+                y1={0}
+                y2={Math.min(limiteNormal, dominioY[1])}
+                fill={COR_AREA_NORMAL}
+                fillOpacity={OPACIDADE_AREA_COTA}
+                stroke="none"
+                ifOverflow="hidden"
+              />
+            )}
+            {detalhado && cotaAtencao !== null && cotaAtencao < dominioY[1] && (
+              <ReferenceArea
+                y1={cotaAtencao}
+                y2={Math.min(cotaInundacao, dominioY[1])}
+                fill={COR_AREA_ATENCAO}
+                fillOpacity={OPACIDADE_AREA_COTA}
+                stroke="none"
+                ifOverflow="hidden"
+              />
+            )}
+            {detalhado && cotaInundacao !== null && cotaInundacao < dominioY[1] && (
+              <ReferenceArea
+                y1={cotaInundacao}
+                y2={dominioY[1]}
+                fill={COR_AREA_COTA}
+                fillOpacity={OPACIDADE_AREA_COTA}
+                stroke="none"
+                ifOverflow="hidden"
+              />
+            )}
 
             {/* Linha: observado (usa observadoLinha, sem buracos internos) */}
             <Line
@@ -834,18 +1060,34 @@ const ChartNivel = forwardRef(function ChartNivel(
             <Line
               type="linear"
               dataKey="previsao"
-              name="Previsão"
+              name={rotuloPrevisao}
               stroke="#2A3D59"
               strokeWidth={2.5}
               dot={false}
               connectNulls={true}
             />
 
-            {/* Área: faixa de erro médio em torno da previsão */}
+            {/* Linha tracejada: modelo sem a correção do offset (visão detalhada) */}
+            {detalhado && offset !== null && (
+              <Line
+                type="linear"
+                dataKey="previsaoSemCorrecao"
+                name="Modelo sem correção"
+                stroke="#2A3D59"
+                strokeWidth={2}
+                strokeDasharray="6 4"
+                strokeOpacity={0.75}
+                dot={false}
+                connectNulls={true}
+                isAnimationActive={false}
+              />
+            )}
+
+            {/* Área: faixa de erro em torno da previsão (±MAE no card, ±RMSE no detalhado) */}
             <Area
               type="monotone"
               dataKey="faixaErro"
-              name="Erro médio"
+              name={detalhado ? "Faixa de erro" : "Erro médio"}
               stroke="none"
               fill="#808080"
               fillOpacity={0.25}
@@ -854,8 +1096,9 @@ const ChartNivel = forwardRef(function ChartNivel(
               isAnimationActive={false}
             />
 
-            {/* Linha: cota de inundação (oculta para algumas estações) */}
-            {!ocultarLinhaCota && (
+            {/* Linha: cota de inundação (oculta para algumas estações; na visão
+                detalhada a cota é representada pelas áreas de fundo) */}
+            {!ocultarLinhaCota && !detalhado && (
               <Line
                 type="linear"
                 dataKey="cotaInundacao"

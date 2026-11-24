@@ -3,7 +3,13 @@ import LayerVazao from "./layers/layerVazao";
 import LayerCampos from "./layers/layerCampos";
 import { MarcadoresEstacoes, PainelEstacoes } from "./layers/layerEstacoes";
 import { formatarData, useDataBase } from "./layers/camposTemporais";
-import { ehCenario, ehCampoTemporal, horizonteTimeline } from "./layers/camadas";
+import {
+  ehCenario,
+  ehCampoTemporal,
+  ehExperimental,
+  horizonteTimeline,
+  ESTACOES_EXPERIMENTAIS
+} from "./layers/camadas";
 import Timeline from "./Timeline";
 import LegendaMapa from "./LegendaMapa";
 import EscalaVetores from "./EscalaVetores";
@@ -24,10 +30,18 @@ export default function MapView({
   setTimeStep,
   painelAberto,
   fonteDados,
-  camadaBase,
-  vetores,
-  mostrarMalha
+  camadaBase: camadaBaseSelecionada,
+  vetores: vetoresSelecionados,
+  mostrarMalha,
+  modeloExperimental
 }) {
+  // Experimental: só gráficos de nível nas estações (sem campos, vetores ou timeline)
+  const experimental = ehExperimental(fonteDados);
+  const camadaBase = experimental ? null : camadaBaseSelecionada;
+  const vetores = experimental ? { corrente: false, vento: false } : vetoresSelecionados;
+  const idsEstacoes = experimental ? ESTACOES_EXPERIMENTAIS : null;
+  const modeloGrafico = experimental ? modeloExperimental : null;
+
   const mapRef = useRef();
 
   useEffect(() => {
@@ -106,7 +120,7 @@ export default function MapView({
           timeStep={timeStep}
           camadaBase={camadaBase}
           vetores={vetores}
-          mostrarMalha={mostrarMalha}
+          mostrarMalha={mostrarMalha && !experimental}
           onDataHora={setDataDoArquivo}
         />
 
@@ -114,6 +128,7 @@ export default function MapView({
           <MarcadoresEstacoes
             selecionados={abertos("nivel")}
             onSelecionar={selecionarEstacao}
+            ids={idsEstacoes}
           />
         )}
         
@@ -150,6 +165,7 @@ export default function MapView({
             <PainelEstacoes
               selecionados={abertos("nivel")}
               onSelecionar={selecionarEstacao}
+              ids={idsEstacoes}
             />
           )}
           <EscalaVetores vetores={vetores} />
@@ -179,6 +195,7 @@ export default function MapView({
           onFixar={() => fixarGrafico(grafico.chave)}
           mapRef={mapRef}
           isMobile={isMobile}
+          modeloExperimental={grafico.tipo === "nivel" ? modeloGrafico : null}
         />
       ))}
         </div>

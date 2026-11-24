@@ -1,5 +1,6 @@
 import { useEffect, useState, forwardRef } from "react";
-import ChartNivel, { SENSOR_POR_ID, caminhoHistorico } from "./LineChartNivel";
+import { BotaoFecharModal } from "./ModalCentral";
+import ChartNivel, { SENSOR_POR_ID, caminhoHistorico, formatarDecimal } from "./LineChartNivel";
 import "./PainelGraficoNivel.css";
 
 const AZUL = "#2A3D59";
@@ -281,19 +282,107 @@ function HistoricoPrevisoes({ estacao, alturaGrafico }) {
   );
 }
 
+/* ==================== MEDIDAS DE DISPERSÃO ==================== */
+
+// Só abre a visão detalhada se o JSON tiver as métricas usadas no gráfico
+const temMetricas = (m) =>
+  Boolean(m) && [m.offset_cm, m.rmse_cm, m.n_pontos_comparados].every((v) => typeof v === "number");
+
+function BotaoDispersao({ onClick }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      style={{
+        width: "100%",
+        marginTop: "12px",
+        padding: "9px 12px",
+        borderRadius: "8px",
+        border: "1px solid rgba(42, 61, 89, 0.15)",
+        background: "rgba(255, 255, 255, 0.7)",
+        color: AZUL,
+        fontFamily: "inherit",
+        fontSize: "13.5px",
+        fontWeight: "700",
+        cursor: "pointer",
+        transition: "all 0.15s ease"
+      }}
+      onMouseEnter={(e) => (e.currentTarget.style.background = "rgba(42, 61, 89, 0.08)")}
+      onMouseLeave={(e) => (e.currentTarget.style.background = "rgba(255, 255, 255, 0.7)")}
+    >
+      VER MEDIDAS DE DISPERSÃO E DETALHES
+    </button>
+  );
+}
+
+/**
+ * Conteúdo da visão "Ver medidas de dispersão e detalhes". A moldura (card
+ * central, overlay, animação) é o ModalCentral, aberto pela JanelaGrafico.
+ */
+export function ConteudoDispersao({ estacao, titulo, metricas, isMobile, onFechar }) {
+  return (
+    <>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "12px" }}>
+        <div style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
+          <span style={{ fontSize: isMobile ? "16px" : "18px", fontWeight: "700", color: AZUL, lineHeight: 1.2 }}>
+            {estacao.nome}
+          </span>
+          <span
+            style={{
+              fontSize: "11px",
+              textTransform: "uppercase",
+              letterSpacing: "0.5px",
+              color: CINZA,
+              fontWeight: "600"
+            }}
+          >
+            {titulo} · Medidas de dispersão
+          </span>
+        </div>
+        <BotaoFecharModal onClick={onFechar} />
+      </div>
+
+      {/* O gráfico ocupa toda a altura que sobra no card central */}
+      <div style={{ flex: 1, minHeight: 0, marginTop: "8px" }}>
+        <ChartNivel estacaoSelecionada={estacao} titulo={titulo} ocultarCabecalho detalhado />
+      </div>
+
+      <div style={{ padding: "4px 4px 0", fontSize: "13.5px", color: AZUL, lineHeight: 1.5, flexShrink: 0 }}>
+        <p style={{ margin: 0 }}>
+          Métricas calculadas com base em {metricas.n_pontos_comparados} valores comparados entre modelo e observação.
+        </p>
+        <p style={{ margin: 0, fontWeight: "700" }}>
+          Offset/viés: {formatarDecimal(metricas.offset_cm, true)} cm · RMSE: {formatarDecimal(metricas.rmse_cm)} cm
+        </p>
+      </div>
+    </>
+  );
+}
+
 /* ==================== PAINEL ==================== */
 
 /**
  * Conteúdo do pop-up de nível: gráfico da previsão atual, tabela com os mesmos
  * dados e, rolando para baixo, o histórico de previsões dos últimos dias.
  * O ref é repassado ao gráfico principal (download em PNG).
+ * - onAbrirDispersao(metricas): abre "Ver medidas de dispersão e detalhes"
+ *   (o card central é controlado pela JanelaGrafico)
  */
 const PainelGraficoNivel = forwardRef(function PainelGraficoNivel(
-  { estacaoSelecionada, titulo, alturaGrafico, acoes, isMobile },
+  {
+    estacaoSelecionada,
+    titulo,
+    alturaGrafico,
+    acoes,
+    isMobile,
+    modeloExperimental = null,
+    onAbrirDispersao
+  },
   ref
 ) {
   const [dados, setDados] = useState([]);
   const [atualizadoEm, setAtualizadoEm] = useState(null);
+  const [metricas, setMetricas] = useState(null);
 
   return (
     <>
@@ -361,9 +450,11 @@ const PainelGraficoNivel = forwardRef(function PainelGraficoNivel(
           ref={ref}
           estacaoSelecionada={estacaoSelecionada}
           titulo={titulo}
+          modeloExperimental={modeloExperimental}
           ocultarCabecalho
           onDados={setDados}
           onAtualizadoEm={setAtualizadoEm}
+          onMetricas={setMetricas}
         />
       </div>
 
@@ -374,7 +465,15 @@ const PainelGraficoNivel = forwardRef(function PainelGraficoNivel(
         </>
       )}
 
-      <HistoricoPrevisoes estacao={estacaoSelecionada} alturaGrafico={alturaGrafico} />
+      {/* O histórico é das previsões do TELEMAC: não se aplica ao modo experimental */}
+      {!modeloExperimental && (
+        <HistoricoPrevisoes estacao={estacaoSelecionada} alturaGrafico={alturaGrafico} />
+      )}
+
+      {/* Só aparece se a estação tiver métricas em correcao_niveis.json */}
+      {!modeloExperimental && onAbrirDispersao && temMetricas(metricas) && (
+        <BotaoDispersao onClick={() => onAbrirDispersao(metricas)} />
+      )}
       <div style={{ height: "6px" }} />
     </div>
     </>

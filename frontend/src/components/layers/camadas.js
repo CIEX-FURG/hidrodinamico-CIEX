@@ -64,7 +64,50 @@ export const CENARIOS = [
   { id: "cenario1", rotulo: "Maio de 2024", prefixo: "maio_2024", dias: 30 }
 ];
 
-export const buscarCenario = (fonteDados) => CENARIOS.find((c) => c.id === fonteDados);
+/* ==================== EXPERIMENTAL ====================
+   Terceira opção em "Natureza dos dados": previsões de nível por estação
+   geradas por modelos experimentais (CSVs em /data/exp3, um por estação).
+   Não há campos no mapa, só os gráficos de nível das estações. */
+
+export const FONTE_EXPERIMENTAL = "experimental";
+
+export const ehExperimental = (fonteDados) => fonteDados === FONTE_EXPERIMENTAL;
+
+export const PASTA_EXPERIMENTAL = "/data/exp3";
+
+// Modelos experimentais. `id` é o valor da coluna "preditor" dos CSVs.
+// Para tirar um modelo do ar (ex.: quando não estiver respondendo bem),
+// mude `disponivel` para false: ele continua listado no painel, mas não
+// pode ser selecionado.
+export const MODELOS_EXPERIMENTAIS = [
+  { id: "chronos2", rotulo: "Chronos 2", disponivel: false },
+  { id: "chronos2_zeroshot", rotulo: "Chronos 2 (zero-shot)", disponivel: false },
+  { id: "moirai1", rotulo: "Moirai 1", disponivel: false },
+  { id: "moirai1_zeroshot", rotulo: "Moirai 1 (zero-shot)", disponivel: false },
+  { id: "timesfm3", rotulo: "TimesFM 3", disponivel: false },
+  { id: "tirex2", rotulo: "TiRex 2", disponivel: false }
+];
+
+export const buscarModelo = (id) => MODELOS_EXPERIMENTAIS.find((m) => m.id === id);
+
+// Primeiro modelo disponível (seleção inicial)
+export const MODELO_EXPERIMENTAL_PADRAO =
+  MODELOS_EXPERIMENTAIS.find((m) => m.disponivel)?.id ?? null;
+
+// CSV de cada estação (ID igual ao das estações de nível)
+export const ARQUIVO_EXPERIMENTAL_POR_ID = {
+  1: "resultados_5dias_sensor_1_CCMAR_exp3.csv",
+  2: "resultados_5dias_sensor_2_Sao_Lourenco_do_Sul_exp3.csv",
+  3: "resultados_5dias_sensor_3_Arambare_exp3.csv",
+  4: "resultados_5dias_sensor_4_Sao_Jose_do_Norte_exp3.csv",
+  5: "resultados_5dias_sensor_5_Itapua_exp3.csv",
+  6: "resultados_5dias_sensor_6_Tavares_exp3.csv"
+};
+
+// Estações exibidas no mapa no modo experimental
+export const ESTACOES_EXPERIMENTAIS = Object.keys(ARQUIVO_EXPERIMENTAL_POR_ID).map(Number);
+
+export const buscarCenario =(fonteDados) => CENARIOS.find((c) => c.id === fonteDados);
 
 export const ehCenario = (fonteDados) => Boolean(buscarCenario(fonteDados));
 

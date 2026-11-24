@@ -6,7 +6,7 @@ import { useTheme } from "@mui/material/styles";
 const STATIONS = [
   { id: 1, nome: "FURG - CCMAR", latitude: -32.02738, longitude: -52.10208 },
   { id: 2, nome: "São Lourenço do Sul", latitude: -31.36905, longitude: -51.96128 },
-  { id: 3, nome: "Arambaré", latitude: -30.90649, longitude: -51.49224 },
+  // { id: 3, nome: "Arambaré", latitude: -30.90649, longitude: -51.49224 },
   { id: 4, nome: "São José do Norte", latitude: -32.01310, longitude: -52.04398 },
   { id: 5, nome: "Itapuã", latitude: -30.38512, longitude: -51.05926 },
   // { id: 6, nome: "Tavares", latitude: -31.28002, longitude: -51.15804 },
@@ -23,11 +23,14 @@ const DEFESA_CIVIL_IDS = [8, 9, 10, 11];
 const isDefesaCivil = (stationId) =>
   DEFESA_CIVIL_IDS.includes(stationId);
 
+// `ids`: restringe às estações informadas (ex.: modo experimental); null = todas
+const filtrarEstacoes = (ids) => (ids ? STATIONS.filter((s) => ids.includes(s.id)) : STATIONS);
+
 /** Marcadores das estações de nível; o clique abre o gráfico. */
-export function MarcadoresEstacoes({ selecionados, onSelecionar }) {
+export function MarcadoresEstacoes({ selecionados, onSelecionar, ids = null }) {
   return (
     <MarcadoresRotulados
-      pontos={STATIONS}
+      pontos={filtrarEstacoes(ids)}
       selecionados={selecionados}
       onSelecionar={onSelecionar}
       corPonto={(station) => (isDefesaCivil(station.id) ? "#F9A825" : "#2A3D59")}
@@ -37,7 +40,9 @@ export function MarcadoresEstacoes({ selecionados, onSelecionar }) {
 }
 
 /** Lista de estações (atalho para o gráfico) e legenda dos pontos. */
-export function PainelEstacoes({ selecionados = [], onSelecionar }) {
+export function PainelEstacoes({ selecionados = [], onSelecionar, ids = null }) {
+  const estacoes = filtrarEstacoes(ids);
+  const temDefesaCivil = estacoes.some((s) => isDefesaCivil(s.id));
   const theme = useTheme();
   const isMobile = useMediaQuery(theme.breakpoints.down("sm"));
   const [estacoesAbertas, setEstacoesAbertas] = useState(!isMobile);
@@ -127,7 +132,7 @@ export function PainelEstacoes({ selecionados = [], onSelecionar }) {
             marginTop: isMobile ? "6px" : "10px",
           }}
         >
-          {[...STATIONS]
+          {[...estacoes]
             .sort((a, b) =>
               a.nome.localeCompare(b.nome, "pt-BR", {
                 sensitivity: "base",
@@ -253,7 +258,8 @@ export function PainelEstacoes({ selecionados = [], onSelecionar }) {
         </span>
       </div>
 
-      {/* Defesa Civil */}
+      {/* Defesa Civil (só quando há estações da Defesa Civil visíveis) */}
+      {temDefesaCivil && (
       <div
         style={{
           display: "flex",
@@ -284,6 +290,7 @@ export function PainelEstacoes({ selecionados = [], onSelecionar }) {
           Defesa Civil
         </span>
       </div>
+      )}
     </div>
   </div>
   );

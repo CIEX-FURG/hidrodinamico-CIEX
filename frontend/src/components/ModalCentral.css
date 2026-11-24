@@ -1,0 +1,90 @@
+/* Card central compartilhado: "Expandir" e "Ver medidas de dispersão e detalhes".
+   Fica acima das janelas de gráfico (z-index até ~2010). */
+.overlay-central {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0);
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  z-index: 3000;
+  transition: background 180ms ease;
+}
+
+.overlay-central--aberto {
+  background: rgba(0, 0, 0, 0.5);
+}
+
+.overlay-central--fechando {
+  background: rgba(0, 0, 0, 0);
+}
+
+.modal-central {
+  background: #ffffff;
+  border-radius: 16px;
+  box-shadow: 0 10px 30px rgba(42, 61, 89, 0.25);
+  padding: 16px;
+  width: 90%;
+  max-width: 960px;
+  height: min(680px, 92vh);
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  font-family: system-ui, -apple-system, sans-serif;
+  outline: none;
+  opacity: 0;
+  transform: scale(0.97);
+  transition: opacity 180ms ease, transform 180ms ease;
+}
+
+.modal-central--aberto {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.modal-central--fechando {
+  opacity: 0;
+  transform: scale(0.97);
+}
+
+/* Área abaixo do cabeçalho: ocupa o restante da altura do card */
+.modal-central__corpo {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.modal-central__fechar {
+  background: rgba(42, 61, 89, 0.1);
+  border: none;
+  border-radius: 50%;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #2a3d59;
+  transition: background 0.2s;
+}
+
+.modal-central__fechar:hover {
+  background: rgba(42, 61, 89, 0.18);
+}
+
+@media (max-width: 600px) {
+  .modal-central {
+    width: 95vw;
+    padding: 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .overlay-central,
+  .modal-central {
+    transition: none;
+  }
+}
