@@ -159,6 +159,7 @@ export default function JanelaGrafico({
       aberto={modalAberto}
       onFechar={fecharModal}
       chaveConteudo={modal.tipo}
+      baixo={modal.tipo === "dispersao"}
       rotulo={`${modal.tipo === "dispersao" ? "Medidas de dispersão" : "Nível"} - ${ponto.nome}`}
     >
       <div className="modal-central__corpo">

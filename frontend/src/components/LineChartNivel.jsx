@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef, forwardRef, useImperativeHandle } from "react";
+import { useEffect, useMemo, useState, useRef, forwardRef, useImperativeHandle } from "react";
 import {
   ComposedChart,
   Line,
@@ -17,6 +17,7 @@ import * as htmlToImage from "html-to-image";
 import useMediaQuery from "@mui/material/useMediaQuery";
 import { useTheme } from "@mui/material/styles";
 import {
+  MODELOS_EXPERIMENTAIS,
   buscarModelo,
   buscarUltimaRodada,
   caminhoExperimental,
@@ -124,6 +125,106 @@ function lerCsvExperimental(texto) {
   return { serie, inicioRodada: primeira ? subtrairHoras(primeira.data, primeira.horizonte) : null };
 }
 
+// Texto do CSV, ou null se não existir (o servidor de desenvolvimento
+// devolve o index.html com status 200 para arquivo inexistente)
+const lerTextoCsv = (caminho) =>
+  caminho
+    ? fetch(caminho, { cache: "no-cache" })
+        .then((res) => (res.ok ? res.text() : null))
+        .then((texto) => (texto && !/^\s*</.test(texto) ? texto : null))
+        .catch(() => null)
+    : Promise.resolve(null);
+
+/**
+ * Previsão de um modelo experimental para um sensor:
+ * 1º o CSV direto na pasta do modelo; 2º a rodada mais recente em subpasta
+ * (com metadados: início da rodada e avisos da estação).
+ * Retorna { serie, inicio, aviso } ou null se não houver previsão.
+ */
+function carregarPrevisaoExperimental(idModelo, nomeSensor) {
+  let inicio = null;
+  let aviso = null;
+
+  const carregarRodada = () =>
+    buscarUltimaRodada(idModelo).then((encontrada) => {
+      if (!encontrada) return null;
+      const { rodada, metadados } = encontrada;
+      // Início da rodada ("2026-11-30T17:00:00Z", UTC como a coluna data)
+      inicio = metadados?.origem_utc ?? null;
+      aviso =
+        Object.values(metadados?.estacoes ?? {}).find((e) => e?.estacao === nomeSensor)?.aviso ??
+        null;
+      return lerTextoCsv(caminhoExperimental(idModelo, rodada, nomeSensor));
+    });
+
+  return lerTextoCsv(caminhoExperimentalDireto(idModelo, nomeSensor))
+    .then((texto) => texto ?? carregarRodada())
+    .then((texto) => {
+      if (!texto) return null;
+      const { serie, inicioRodada } = lerCsvExperimental(texto);
+      return serie.length ? { serie, inicio: inicio ?? inicioRodada, aviso } : null;
+    })
+    .catch(() => null);
+}
+
+// Normaliza diferentes formatos de data para timestamp (ms); o "Z" é
+// descartado, como nas demais datas do gráfico
+function obterTimestamp(dateStr) {
+  if (!dateStr) return null;
+  const padronizada = (dateStr.includes(" ") ? dateStr.replace(" ", "T") : dateStr)
+    .replace(/Z$/, "")
+    .split(".")[0];
+  const d = new Date(padronizada);
+  return !isNaN(d.getTime()) ? d.getTime() : null;
+}
+
+// Cores das linhas dos modelos experimentais na comparação (visão detalhada),
+// na ordem de MODELOS_EXPERIMENTAIS
+const CORES_COMPARACAO = ["#0097A7", "#C2185B", "#7CB342", "#6D4C41"];
+const chaveComparacao = (id) => `comparacao_${id}`;
+// Cor fixa de cada modelo (mesma na aba Experimental e na comparação)
+const corModelo = (id) =>
+  CORES_COMPARACAO[Math.max(0, MODELOS_EXPERIMENTAIS.findIndex((m) => m.id === id)) % CORES_COMPARACAO.length];
+// Cor da previsão do TELEMAC
+const COR_TELEMAC = "#2A3D59";
+
+/**
+ * Acrescenta às linhas do gráfico as previsões experimentais escolhidas
+ * (campo comparacao_<id>). Horários que só existem na série experimental
+ * viram novos pontos; neles a linha do observado é interpolada entre os
+ * vizinhos (até limiarGapMs) para não ser cortada.
+ */
+function mesclarComparacao(base, series, limiarGapMs) {
+  const ids = Object.keys(series);
+  if (!ids.length) return base;
+
+  const porTs = new Map(base.map((item) => [item.timestamp, { ...item }]));
+  for (const id of ids) {
+    const chave = chaveComparacao(id);
+    for (const p of series[id]) {
+      const ts = obterTimestamp(p.data);
+      if (!ts) continue;
+      if (!porTs.has(ts)) porTs.set(ts, { timestamp: ts, dataOriginal: p.data, novo: true });
+      porTs.get(ts)[chave] = p.valor;
+    }
+  }
+
+  const lista = [...porTs.values()].sort((a, b) => a.timestamp - b.timestamp);
+  const comObservado = lista.filter((i) => typeof i.observadoLinha === "number");
+  return lista.map((item) => {
+    if (!item.novo) return item;
+    const k = comObservado.findIndex((o) => o.timestamp > item.timestamp);
+    const [ant, prox] = [comObservado[k - 1], comObservado[k]];
+    let observadoLinha = null;
+    if (k > 0 && ant && prox && prox.timestamp - ant.timestamp <= limiarGapMs) {
+      const f = (item.timestamp - ant.timestamp) / (prox.timestamp - ant.timestamp);
+      observadoLinha = ant.observadoLinha + f * (prox.observadoLinha - ant.observadoLinha);
+    }
+    const { novo: _novo, ...resto } = item;
+    return { ...resto, observadoLinha };
+  });
+}
+
 // "2026-11-30T17:30:00Z", 0.5 → "2026-11-30T17:00" (mantém o horário do
 // arquivo, como nas demais datas do gráfico)
 function subtrairHoras(texto, horas) {
@@ -219,7 +320,60 @@ const ChartNivel = forwardRef(function ChartNivel(
   // ESTADOS E REFS
   // ---------------------------------------------------------------------
   const chartRef = useRef(null);
-  const [data, setData] = useState([]);
+  // Linhas vindas da carga (observado, previsão, faixa); `data` (abaixo)
+  // acrescenta as previsões experimentais escolhidas para comparação
+  const [dadosBase, setData] = useState([]);
+
+  // Visão detalhada: caixas de seleção da legenda
+  const [mostrarSemCorrecao, setMostrarSemCorrecao] = useState(true);
+  const [mostrarFaixa, setMostrarFaixa] = useState(true);
+  // Modelos experimentais marcados para comparação e suas séries:
+  // { [id]: { estado: "carregando" | "ok" | "indisponivel", serie } }
+  const [comparacao, setComparacao] = useState({});
+  const modelosComparacao = detalhado
+    ? MODELOS_EXPERIMENTAIS.filter((m) => m.disponivel && m.pasta)
+    : [];
+  const corComparacao = corModelo;
+
+  const seriesComparacao = Object.fromEntries(
+    Object.entries(comparacao)
+      .filter(([, c]) => c.estado === "ok")
+      .map(([id, c]) => [id, c.serie])
+  );
+  const chaveSeries = Object.keys(seriesComparacao).sort().join(",");
+  const data = useMemo(
+    () => mesclarComparacao(dadosBase, seriesComparacao, 2 * 60 * 60 * 1000),
+    // seriesComparacao é recriado a cada render; a chave identifica o conteúdo
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [dadosBase, chaveSeries]
+  );
+
+  // Estação atual: descarta respostas que chegarem depois de trocar de estação
+  const estacaoAtualRef = useRef(estacaoSelecionada.id);
+
+  // Marca/desmarca um modelo; a série é carregada a cada vez que é marcado
+  const alternarComparacao = (id) => {
+    if (comparacao[id]) {
+      setComparacao(({ [id]: _removido, ...resto }) => resto);
+      return;
+    }
+    setComparacao((atual) => ({ ...atual, [id]: { estado: "carregando" } }));
+    const idEstacao = estacaoSelecionada.id;
+    carregarPrevisaoExperimental(id, SENSOR_POR_ID[idEstacao]).then((r) => {
+      if (estacaoAtualRef.current !== idEstacao) return;
+      setComparacao((agora) =>
+        agora[id]?.estado === "carregando"
+          ? { ...agora, [id]: r ? { estado: "ok", serie: r.serie } : { estado: "indisponivel" } }
+          : agora
+      );
+    });
+  };
+
+  // Outra estação: limpa as comparações
+  useEffect(() => {
+    estacaoAtualRef.current = estacaoSelecionada.id;
+    setComparacao({});
+  }, [estacaoSelecionada]);
   const [loading, setLoading] = useState(false);
   const [erroMedio, setErroMedio] = useState(null);
   // Faixa em torno da previsão: "intervalo" (80 %, cresce com o horizonte),
@@ -239,13 +393,20 @@ const ChartNivel = forwardRef(function ChartNivel(
   const limiteNormal = cotaAtencao ?? cotaInundacao;
   const ocultarLinhaCota = ESTACOES_LINHA_COTA_OCULTA.includes(estacaoSelecionada.id);
   const isDefesaCivil = ESTACOES_DEFESA_CIVIL.includes(estacaoSelecionada.id);
+  // Rótulo e cor da linha "previsao": na aba Experimental é a do modelo
+  // (com a do TELEMAC sobreposta); na visão detalhada, identifica o TELEMAC
   const rotuloPrevisao = modeloExperimental
     ? `Previsão - ${buscarModelo(modeloExperimental)?.rotulo ?? modeloExperimental}`
+    : detalhado
+    ? "Previsão (TELEMAC)"
     : "Previsão";
+  const corPrevisao = modeloExperimental ? corModelo(modeloExperimental) : COR_TELEMAC;
   const LIMIAR_GAP_OBSERVADO_MS = 2 * 60 * 60 * 1000; // 2 horas
   // Experimental: observado exibido antes do início da previsão, para
   // comparar a continuidade da série com a rodada
   const JANELA_OBSERVADO_EXPERIMENTAL_MS = 48 * 60 * 60 * 1000;
+  // Duração de uma rodada do TELEMAC (LIMITE_STEPS = 96 h no pós-processamento)
+  const HORIZONTE_TELEMAC_MS = 96 * 60 * 60 * 1000;
 
   // ---------------------------------------------------------------------
   // EIXO X (tempo) — domínio baseado no range de datas com previsão
@@ -255,12 +416,17 @@ const ChartNivel = forwardRef(function ChartNivel(
       return ["auto", "auto"];
     }
 
+    // Todas as linhas de previsão entram no domínio: a principal, a do
+    // TELEMAC sobreposta (aba Experimental) e as de comparação (detalhado).
+    // Assim nenhuma fica fora da tela, mesmo que os períodos não coincidam.
+    const temValorNum = (v) => v !== null && v !== undefined && !isNaN(v);
     const timestampsPrevisao = data
       .filter(
         (item) =>
-          item.previsao !== null &&
-          item.previsao !== undefined &&
-          !isNaN(item.timestamp)
+          !isNaN(item.timestamp) &&
+          (temValorNum(item.previsao) ||
+            temValorNum(item.previsaoTelemac) ||
+            Object.keys(item).some((k) => k.startsWith("comparacao_") && temValorNum(item[k])))
       )
       .map((item) => item.timestamp);
 
@@ -300,7 +466,11 @@ const ChartNivel = forwardRef(function ChartNivel(
       cursor.setDate(cursor.getDate() + 1);
     }
 
-    return ticks;
+    // Períodos longos (ex.: previsões de datas distantes sobrepostas): pula
+    // dias para não passar de ~10 rótulos e eles não se sobreporem
+    const MAX_TICKS = 10;
+    const passo = Math.ceil(ticks.length / MAX_TICKS);
+    return passo > 1 ? ticks.filter((_, i) => i % passo === 0) : ticks;
   })();
 
   // Reduz a quantidade de ticks pela metade para telas mobile
@@ -312,17 +482,33 @@ const ChartNivel = forwardRef(function ChartNivel(
 
   // Calcula o domínio (min/max) do eixo Y com margem de 15% e arredondado para múltiplo de 5
   const dominioY = (() => {
-    const valores = data
+    // Com linhas sobrepostas (aba Experimental ou comparação no detalhado),
+    // só o que está dentro do eixo X: séries fora da tela não alteram a escala.
+    // Sem elas, a escala é calculada como sempre foi.
+    const [xMin, xMax] = dominioPrevisao;
+    const temSobreposicao = Boolean(modeloExperimental) || Object.keys(seriesComparacao).length > 0;
+    const visiveisX =
+      temSobreposicao && typeof xMin === "number"
+        ? data.filter((item) => item.timestamp >= xMin && item.timestamp <= xMax)
+        : data;
+    const valores = visiveisX
       .flatMap((item) => [
         item.observado,
         item.observadoHidrosens,
         item.previsao,
+        item.previsaoTelemac,
         // O intervalo de confiança entra na escala (se abre bastante no fim do horizonte)
         ...(intervaloConfianca ? [item.previsaoMin, item.previsaoMax] : []),
         // Na visão detalhada a cota vira área de fundo e não entra na escala;
-        // entram o modelo sem correção e a faixa de ±RMSE
+        // entram o que estiver ativo na legenda: modelo sem correção, faixa de
+        // ±RMSE e previsões experimentais de comparação
         ...(detalhado
-          ? [item.previsaoSemCorrecao, item.previsaoMin, item.previsaoMax]
+          ? [
+              mostrarSemCorrecao ? item.previsaoSemCorrecao : null,
+              mostrarFaixa ? item.previsaoMin : null,
+              mostrarFaixa ? item.previsaoMax : null,
+              ...Object.keys(seriesComparacao).map((id) => item[chaveComparacao(id)]),
+            ]
           : [ocultarLinhaCota ? null : item.cotaInundacao]),
       ])
       .filter((v) => v !== null && v !== undefined);
@@ -469,40 +655,13 @@ const ChartNivel = forwardRef(function ChartNivel(
     let rodadaExperimental = null;
     let avisoExperimental = null;
 
-    // Texto do CSV, ou null se não existir (o servidor de desenvolvimento
-    // devolve o index.html com status 200 para arquivo inexistente)
-    const lerTextoCsv = (caminho) =>
-      caminho
-        ? fetch(caminho, { cache: "no-cache" })
-            .then((res) => (res.ok ? res.text() : null))
-            .then((texto) => (texto && !/^\s*</.test(texto) ? texto : null))
-            .catch(() => null)
-        : Promise.resolve(null);
-
-    // Rodada mais recente em subpasta (com metadados: início e avisos)
-    const carregarRodadaExperimental = () =>
-      buscarUltimaRodada(modeloExperimental).then((encontrada) => {
-        if (!encontrada) return null;
-        const { rodada, metadados } = encontrada;
-        // Início da rodada ("2026-11-30T17:00:00Z", UTC como a coluna data)
-        rodadaExperimental = metadados?.origem_utc ?? null;
-        avisoExperimental =
-          Object.values(metadados?.estacoes ?? {}).find((e) => e?.estacao === nomeSensor)
-            ?.aviso ?? null;
-        return lerTextoCsv(caminhoExperimental(modeloExperimental, rodada, nomeSensor));
-      });
-
     const carregarPrevisao = modeloExperimental
-      ? // 1º: CSV direto na pasta do modelo; 2º: rodada mais recente em subpasta
-        lerTextoCsv(caminhoExperimentalDireto(modeloExperimental, nomeSensor))
-          .then((texto) => texto ?? carregarRodadaExperimental())
-          .then((texto) => {
-            if (!texto) throw new Error("Previsão experimental não encontrada");
-            const { serie, inicioRodada } = lerCsvExperimental(texto);
-            rodadaExperimental = rodadaExperimental ?? inicioRodada;
-            return serie.length ? serie : null;
-          })
-          .catch(() => null)
+      ? carregarPrevisaoExperimental(modeloExperimental, nomeSensor).then((r) => {
+          if (!r) return null;
+          rodadaExperimental = r.inicio;
+          avisoExperimental = r.aviso;
+          return r.serie;
+        })
       : dataHistorico
       ? fetch(caminhoHistorico(nomeSensor, dataHistorico))
           .then((res) => {
@@ -546,8 +705,14 @@ const ChartNivel = forwardRef(function ChartNivel(
             .catch(() => [])
         : Promise.resolve([]),
       carregarRodadasPassadas,
+      // Aba Experimental: previsão do TELEMAC sobreposta à do modelo
+      modeloExperimental
+        ? fetch(`/data/time_serie_${nomeSensor}.json`)
+            .then((res) => res.json())
+            .catch(() => [])
+        : Promise.resolve([]),
     ])
-      .then(([jsonObservado, jsonPrevisao, jsonCorrecao, jsonHidrosens, rodadasPassadas]) => {
+      .then(([jsonObservado, jsonPrevisao, jsonCorrecao, jsonHidrosens, rodadasPassadas, jsonTelemac]) => {
         // Métricas de validação: só valem para a previsão atual do TELEMAC
         const metricas =
           dataHistorico || modeloExperimental ? null : jsonCorrecao[nomeSensor] ?? null;
@@ -591,17 +756,6 @@ const ChartNivel = forwardRef(function ChartNivel(
         } else {
           setErroMedio(null);
         }
-
-        // Normaliza diferentes formatos de data para timestamp (ms)
-        const obterTimestamp = (dateStr) => {
-          if (!dateStr) return null;
-          let dataPadronizada = dateStr.includes(" ")
-            ? dateStr.replace(" ", "T")
-            : dateStr;
-          dataPadronizada = dataPadronizada.replace(/Z$/, "").split(".")[0];
-          const d = new Date(dataPadronizada);
-          return !isNaN(d.getTime()) ? d.getTime() : null;
-        };
 
         // --- Insere os pontos observados (CIEX) no mapa agrupado por timestamp ---
         jsonObservado.forEach((item) => {
@@ -673,6 +827,25 @@ const ChartNivel = forwardRef(function ChartNivel(
           }
         });
 
+        // --- Aba Experimental: previsão do TELEMAC (metros → cm) como linha
+        //     sobreposta (previsaoTelemac); a do modelo continua em "previsao" ---
+        (Array.isArray(jsonTelemac) ? jsonTelemac : []).forEach((item) => {
+          const ts = obterTimestamp(item.data);
+          if (!ts || item.valor === null || item.valor === undefined) return;
+          const valor = Number((item.valor * 100).toFixed(1));
+          if (mapaAgrupado[ts]) {
+            mapaAgrupado[ts].previsaoTelemac = valor;
+          } else {
+            mapaAgrupado[ts] = {
+              timestamp: ts,
+              dataOriginal: item.data,
+              observado: null,
+              previsao: null,
+              previsaoTelemac: valor,
+            };
+          }
+        });
+
         // --- Intervalo de confiança do TELEMAC: erros das rodadas passadas por
         //     horizonte (ver intervaloConfianca.js) ---
         const rodadasEmCm = rodadasPassadas
@@ -695,9 +868,17 @@ const ChartNivel = forwardRef(function ChartNivel(
         const tsPrevisao = Object.values(mapaAgrupado)
           .filter((i) => i.previsao !== null && i.previsao !== undefined)
           .map((i) => i.timestamp);
+        // A previsão do TELEMAC sobreposta nunca é cortada: a janela começa,
+        // no máximo, no início da rodada atual dele (fim da série − 96 h)
+        const tsTelemac = Object.values(mapaAgrupado)
+          .filter((i) => i.previsaoTelemac !== null && i.previsaoTelemac !== undefined)
+          .map((i) => i.timestamp);
+        const inicioRodadaTelemac = tsTelemac.length
+          ? Math.max(...tsTelemac) - HORIZONTE_TELEMAC_MS
+          : Infinity;
         const inicioJanela =
           modeloExperimental && tsPrevisao.length
-            ? Math.min(...tsPrevisao) - JANELA_OBSERVADO_EXPERIMENTAL_MS
+            ? Math.min(Math.min(...tsPrevisao) - JANELA_OBSERVADO_EXPERIMENTAL_MS, inicioRodadaTelemac)
             : -Infinity;
 
         // Faixa em torno da previsão:
@@ -1004,9 +1185,15 @@ const ChartNivel = forwardRef(function ChartNivel(
                     });
 
                 const visiveis = payload.filter(
-                  ({ dataKey }) =>
+                  ({ dataKey, value }) =>
                     !["previsaoMin", "previsaoMax", "faixaErro", "cotaInundacao"].includes(
                       dataKey
+                    ) &&
+                    // Linhas sobrepostas (comparações e TELEMAC na aba Experimental):
+                    // só nos horários em que têm valor
+                    !(
+                      (String(dataKey).startsWith("comparacao_") || dataKey === "previsaoTelemac") &&
+                      (value === null || value === undefined)
                     )
                 );
 
@@ -1052,7 +1239,8 @@ const ChartNivel = forwardRef(function ChartNivel(
                       </p>
                     ) : (
                       tipoFaixa === "erro" &&
-                      erroMedio !== null && (
+                      erroMedio !== null &&
+                      (!detalhado || mostrarFaixa) && (
                         <p style={{ margin: 0, color: "#999" }}>
                           {detalhado
                             ? `± ${formatarDecimal(erroMedio)} cm (RMSE)`
@@ -1070,7 +1258,10 @@ const ChartNivel = forwardRef(function ChartNivel(
               verticalAlign="top"
               content={() => {
                 const itens = [
-                  { label: rotuloPrevisao, color: "#2A3D59", shape: "circle" },
+                  ...(modeloExperimental
+                    ? [{ label: "Previsão (TELEMAC)", color: COR_TELEMAC, shape: "circle" }]
+                    : []),
+                  { label: rotuloPrevisao, color: corPrevisao, shape: "circle" },
                   {
                     label: isDefesaCivil ? "Observado - DC" : "Observado - CIEX",
                     color: isDefesaCivil ? "#F9A825" : "#ff7300",
@@ -1085,6 +1276,9 @@ const ChartNivel = forwardRef(function ChartNivel(
                           label: `Modelo sem correção (offset: ${formatarDecimal(offset, true)} cm)`,
                           color: "#2A3D59",
                           shape: "dash",
+                          // Caixa de seleção para mostrar/ocultar
+                          marcado: mostrarSemCorrecao,
+                          onAlternar: () => setMostrarSemCorrecao((v) => !v),
                         },
                       ]
                     : []),
@@ -1098,6 +1292,9 @@ const ChartNivel = forwardRef(function ChartNivel(
                             : "Erro médio",
                           color: "#808080",
                           shape: "rect",
+                          ...(detalhado
+                            ? { marcado: mostrarFaixa, onAlternar: () => setMostrarFaixa((v) => !v) }
+                            : {}),
                         },
                       ]
                     : []),
@@ -1121,56 +1318,102 @@ const ChartNivel = forwardRef(function ChartNivel(
                     : []),
                 ];
 
-                return (
-                  <ul
+                // Visão detalhada: modelos experimentais para comparar com o TELEMAC
+                const itensComparacao = modelosComparacao.map((m) => {
+                  const estado = comparacao[m.id]?.estado;
+                  return {
+                    label: `${m.rotulo}${
+                      estado === "carregando"
+                        ? " (carregando…)"
+                        : estado === "indisponivel"
+                        ? " (sem previsão)"
+                        : ""
+                    }`,
+                    color: corComparacao(m.id),
+                    shape: "line",
+                    marcado: Boolean(comparacao[m.id]),
+                    onAlternar: () => alternarComparacao(m.id),
+                  };
+                });
+
+                const estiloLista = {
+                  display: "flex",
+                  justifyContent: "center",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: "16px",
+                  listStyle: "none",
+                  margin: 0,
+                  fontSize: "13px",
+                  fontWeight: 600,
+                };
+
+                const amostra = (item) =>
+                  item.shape === "dash" || item.shape === "line" ? (
+                    <span
+                      style={{
+                        width: 16,
+                        borderTop: `2.5px ${item.shape === "dash" ? "dashed" : "solid"} ${item.color}`,
+                        display: "inline-block",
+                      }}
+                    />
+                  ) : (
+                    <span
+                      style={{
+                        width: 10,
+                        height: 10,
+                        background: item.color,
+                        // áreas de cota: mesma transparência do gráfico, com contorno
+                        opacity: item.shape === "area" ? 0.35 : 1,
+                        outline: item.shape === "area" ? `1px solid ${item.color}` : "none",
+                        borderRadius: item.shape === "circle" ? "50%" : 2,
+                        display: "inline-block",
+                      }}
+                    />
+                  );
+
+                // Item com caixa de seleção: o rótulo inteiro é clicável
+                const itemLegenda = (item) => (
+                  <li
+                    key={item.label}
                     style={{
                       display: "flex",
-                      justifyContent: "center",
-                      flexWrap: "wrap",
-                      gap: "16px",
-                      listStyle: "none",
-                      margin: 0,
-                      padding: "0 0 15px 0",
-                      fontSize: "13px",
-                      fontWeight: 600,
+                      alignItems: "center",
+                      gap: "6px",
+                      color: item.color,
+                      opacity: item.onAlternar && !item.marcado ? 0.6 : 1,
                     }}
                   >
-                    {itens.map((item) => (
-                      <li
-                        key={item.label}
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          gap: "6px",
-                          color: item.color,
-                        }}
-                      >
-                        {item.shape === "dash" ? (
-                          <span
-                            style={{
-                              width: 16,
-                              borderTop: `2.5px dashed ${item.color}`,
-                              display: "inline-block",
-                            }}
-                          />
-                        ) : (
-                          <span
-                            style={{
-                              width: 10,
-                              height: 10,
-                              background: item.color,
-                              // áreas de cota: mesma transparência do gráfico, com contorno
-                              opacity: item.shape === "area" ? 0.35 : 1,
-                              outline: item.shape === "area" ? `1px solid ${item.color}` : "none",
-                              borderRadius: item.shape === "circle" ? "50%" : 2,
-                              display: "inline-block",
-                            }}
-                          />
-                        )}
+                    {item.onAlternar ? (
+                      <label style={{ display: "flex", alignItems: "center", gap: "6px", cursor: "pointer" }}>
+                        <input
+                          type="checkbox"
+                          checked={item.marcado}
+                          onChange={item.onAlternar}
+                          style={{ margin: 0, accentColor: item.color, cursor: "pointer" }}
+                        />
+                        {amostra(item)}
                         {item.label}
-                      </li>
-                    ))}
-                  </ul>
+                      </label>
+                    ) : (
+                      <>
+                        {amostra(item)}
+                        {item.label}
+                      </>
+                    )}
+                  </li>
+                );
+
+                return (
+                  <div style={{ padding: "0 0 15px 0" }}>
+                    <ul style={estiloLista}>{itens.map(itemLegenda)}</ul>
+                    {itensComparacao.length > 0 && (
+                      <ul style={{ ...estiloLista, marginTop: "8px" }}>
+                        <li style={{ color: "#718096", fontWeight: 600 }}>Comparar com:</li>
+                        {itensComparacao.map(itemLegenda)}
+                      </ul>
+                    )}
+                  </div>
                 );
               }}
             />
@@ -1236,19 +1479,33 @@ const ChartNivel = forwardRef(function ChartNivel(
               />
             )}
 
-            {/* Linha: previsão */}
+            {/* Linha: previsão do TELEMAC sob a do modelo (aba Experimental) */}
+            {modeloExperimental && (
+              <Line
+                type="linear"
+                dataKey="previsaoTelemac"
+                name="Previsão (TELEMAC)"
+                stroke={COR_TELEMAC}
+                strokeWidth={2.5}
+                dot={false}
+                connectNulls={true}
+                isAnimationActive={false}
+              />
+            )}
+
+            {/* Linha: previsão (do modelo, na aba Experimental) */}
             <Line
               type="linear"
               dataKey="previsao"
               name={rotuloPrevisao}
-              stroke="#2A3D59"
+              stroke={corPrevisao}
               strokeWidth={2.5}
               dot={false}
               connectNulls={true}
             />
 
             {/* Linha tracejada: modelo sem a correção do offset (visão detalhada) */}
-            {detalhado && offset !== null && (
+            {detalhado && offset !== null && mostrarSemCorrecao && (
               <Line
                 type="linear"
                 dataKey="previsaoSemCorrecao"
@@ -1284,7 +1541,24 @@ const ChartNivel = forwardRef(function ChartNivel(
               legendType="rect"
               connectNulls={true}
               isAnimationActive={false}
+              // Visão detalhada: a faixa pode ser desligada pela legenda
+              hide={detalhado && !mostrarFaixa}
             />
+
+            {/* Linhas: previsões experimentais marcadas para comparação (visão detalhada) */}
+            {Object.keys(seriesComparacao).map((id) => (
+              <Line
+                key={id}
+                type="linear"
+                dataKey={chaveComparacao(id)}
+                name={buscarModelo(id)?.rotulo ?? id}
+                stroke={corComparacao(id)}
+                strokeWidth={2}
+                dot={false}
+                connectNulls={true}
+                isAnimationActive={false}
+              />
+            ))}
 
             {/* Linha: cota de inundação (oculta para algumas estações; na visão
                 detalhada a cota é representada pelas áreas de fundo) */}

@@ -15,7 +15,8 @@ const DURACAO_ANIMACAO_MS = 180;
  * - chaveConteudo: muda quando o conteúdo é trocado com o card aberto
  *   (ex.: expandido → dispersão); o foco volta ao card para o Esc seguir funcionando
  */
-export default function ModalCentral({ aberto, onFechar, rotulo, chaveConteudo, children }) {
+/* - baixo: card um pouco mais baixo (visão "medidas de dispersão") */
+export default function ModalCentral({ aberto, onFechar, rotulo, chaveConteudo, baixo = false, children }) {
   const conteudoRef = useRef(null);
 
   // O react-modal só escuta o Esc dentro do card: se o elemento focado sumir
@@ -32,7 +33,7 @@ export default function ModalCentral({ aberto, onFechar, rotulo, chaveConteudo, 
       contentLabel={rotulo}
       closeTimeoutMS={DURACAO_ANIMACAO_MS}
       className={{
-        base: "modal-central",
+        base: baixo ? "modal-central modal-central--baixo" : "modal-central",
         afterOpen: "modal-central--aberto",
         beforeClose: "modal-central--fechando"
       }}

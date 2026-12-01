@@ -38,6 +38,12 @@
   transition: opacity 180ms ease, transform 180ms ease;
 }
 
+/* Visão "medidas de dispersão": card (e o gráfico, que ocupa a altura que
+   sobra) um pouco mais baixo */
+.modal-central--baixo {
+  height: min(600px, 88vh);
+}
+
 .modal-central--aberto {
   opacity: 1;
   transform: scale(1);

@@ -7,6 +7,10 @@ const AZUL = "#2A3D59";
 const CINZA = "#718096";
 const DIAS_HISTORICO = 5;
 
+// Gráfico de intervalo de confiança na visão "medidas de dispersão".
+// TEMPORARIAMENTE DESATIVADO (em ajuste) — mude para true para reativar.
+const INTERVALO_CONFIANCA_ATIVO = false;
+
 // Diferença observado − previsto: negativa = previsão acima do observado (errou para mais),
 // positiva = previsão abaixo do observado (errou para menos)
 const COR_ERRO = {
@@ -347,8 +351,26 @@ export function ConteudoDispersao({ estacao, titulo, isMobile, onFechar }) {
 
       {/* Rolagem: gráfico de dispersão, explicação dos termos e, abaixo,
           o gráfico do intervalo de confiança */}
-      <div className="rolagem-discreta" style={{ flex: 1, minHeight: 0, overflowY: "auto", marginTop: "8px" }}>
-        <div style={{ height: isMobile ? "300px" : "420px" }}>
+      {/* Sem o intervalo, o gráfico ocupa toda a altura que sobra no card
+          (como antes); com ele, altura fixa e rolagem até o segundo gráfico */}
+      <div
+        className="rolagem-discreta"
+        style={{
+          flex: 1,
+          minHeight: 0,
+          overflowY: "auto",
+          marginTop: "8px",
+          display: "flex",
+          flexDirection: "column"
+        }}
+      >
+        <div
+          style={
+            INTERVALO_CONFIANCA_ATIVO
+              ? { height: isMobile ? "300px" : "420px", flexShrink: 0 }
+              : { flex: 1, minHeight: isMobile ? "300px" : "360px" }
+          }
+        >
           <ChartNivel estacaoSelecionada={estacao} titulo={titulo} ocultarCabecalho detalhado />
         </div>
 
@@ -364,7 +386,7 @@ export function ConteudoDispersao({ estacao, titulo, isMobile, onFechar }) {
           </p>
         </div>
 
-        {intervaloDisponivel !== false && (
+        {INTERVALO_CONFIANCA_ATIVO && intervaloDisponivel !== false && (
           <>
             <TituloSecao>Intervalo de confiança</TituloSecao>
             <div style={{ height: isMobile ? "260px" : "340px" }}>
