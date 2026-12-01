@@ -67,7 +67,9 @@ export const CENARIOS = [
 /* ==================== EXPERIMENTAL ====================
    Terceira opção em "Natureza dos dados": previsões de nível por estação
    geradas por modelos experimentais. Cada modelo tem uma pasta em
-   /data/previsoes_exp3 com uma subpasta por rodada (AAAAMMDDhhmm, UTC):
+   /data/previsoes_exp3. Dois formatos são aceitos, nessa ordem:
+     /data/previsoes_exp3/<pasta>/previsao_<SENSOR>.csv   (rodada atual, direto)
+   ou uma subpasta por rodada (AAAAMMDDhhmm, UTC), com metadados:
      /data/previsoes_exp3/<pasta>/<rodada>/metadados_<rodada>.json
      /data/previsoes_exp3/<pasta>/<rodada>/previsao_<SENSOR>_<rodada>.csv
    (colunas data,horizonte_h,mediana_cm,q10_cm,...,q90_cm; SENSOR como em
@@ -110,6 +112,13 @@ export const MODELO_EXPERIMENTAL_PADRAO =
 const pastaModelo = (idModelo) => {
   const modelo = buscarModelo(idModelo);
   return modelo?.disponivel && modelo.pasta ? `${PASTA_EXPERIMENTAL}/${modelo.pasta}` : null;
+};
+
+// CSV direto na pasta do modelo (sem subpasta de rodada):
+// /data/previsoes_exp3/<pasta>/previsao_<SENSOR>.csv
+export const caminhoExperimentalDireto = (idModelo, nomeSensor) => {
+  const pasta = pastaModelo(idModelo);
+  return pasta ? `${pasta}/previsao_${nomeSensor}.csv` : null;
 };
 
 // Caminho do CSV de previsão de um modelo/rodada para um sensor (null se o

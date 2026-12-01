@@ -16,7 +16,12 @@ import {
 import * as htmlToImage from "html-to-image";
 import useMediaQuery from "@mui/material/useMediaQuery";
 import { useTheme } from "@mui/material/styles";
-import { buscarModelo, buscarUltimaRodada, caminhoExperimental } from "./layers/camadas";
+import {
+  buscarModelo,
+  buscarUltimaRodada,
+  caminhoExperimental,
+  caminhoExperimentalDireto,
+} from "./layers/camadas";
 import {
   HORA_EM_MS,
   NIVEL_CONFIANCA,
@@ -464,25 +469,35 @@ const ChartNivel = forwardRef(function ChartNivel(
     let rodadaExperimental = null;
     let avisoExperimental = null;
 
+    // Texto do CSV, ou null se não existir (o servidor de desenvolvimento
+    // devolve o index.html com status 200 para arquivo inexistente)
+    const lerTextoCsv = (caminho) =>
+      caminho
+        ? fetch(caminho, { cache: "no-cache" })
+            .then((res) => (res.ok ? res.text() : null))
+            .then((texto) => (texto && !/^\s*</.test(texto) ? texto : null))
+            .catch(() => null)
+        : Promise.resolve(null);
+
+    // Rodada mais recente em subpasta (com metadados: início e avisos)
+    const carregarRodadaExperimental = () =>
+      buscarUltimaRodada(modeloExperimental).then((encontrada) => {
+        if (!encontrada) return null;
+        const { rodada, metadados } = encontrada;
+        // Início da rodada ("2026-11-30T17:00:00Z", UTC como a coluna data)
+        rodadaExperimental = metadados?.origem_utc ?? null;
+        avisoExperimental =
+          Object.values(metadados?.estacoes ?? {}).find((e) => e?.estacao === nomeSensor)
+            ?.aviso ?? null;
+        return lerTextoCsv(caminhoExperimental(modeloExperimental, rodada, nomeSensor));
+      });
+
     const carregarPrevisao = modeloExperimental
-      ? buscarUltimaRodada(modeloExperimental)
-          .then((encontrada) => {
-            if (!encontrada) throw new Error("Nenhuma rodada experimental encontrada");
-            const { rodada, metadados } = encontrada;
-            // Início da rodada ("2026-11-30T17:00:00Z", UTC como a coluna data)
-            rodadaExperimental = metadados?.origem_utc ?? null;
-            avisoExperimental =
-              Object.values(metadados?.estacoes ?? {}).find((e) => e?.estacao === nomeSensor)
-                ?.aviso ?? null;
-            return fetch(caminhoExperimental(modeloExperimental, rodada, nomeSensor));
-          })
-          .then((res) => {
-            if (!res.ok) throw new Error("Previsão experimental não encontrada");
-            return res.text();
-          })
+      ? // 1º: CSV direto na pasta do modelo; 2º: rodada mais recente em subpasta
+        lerTextoCsv(caminhoExperimentalDireto(modeloExperimental, nomeSensor))
+          .then((texto) => texto ?? carregarRodadaExperimental())
           .then((texto) => {
-            // Servidor pode devolver o index.html (SPA) para arquivo inexistente
-            if (/^\s*</.test(texto)) throw new Error("Previsão experimental não encontrada");
+            if (!texto) throw new Error("Previsão experimental não encontrada");
             const { serie, inicioRodada } = lerCsvExperimental(texto);
             rodadaExperimental = rodadaExperimental ?? inicioRodada;
             return serie.length ? serie : null;
