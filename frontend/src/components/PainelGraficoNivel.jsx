@@ -1,6 +1,6 @@
 import { useEffect, useState, forwardRef } from "react";
 import { BotaoFecharModal } from "./ModalCentral";
-import ChartNivel, { SENSOR_POR_ID, caminhoHistorico, formatarDecimal } from "./LineChartNivel";
+import ChartNivel, { SENSOR_POR_ID, caminhoHistorico } from "./LineChartNivel";
 import "./PainelGraficoNivel.css";
 
 const AZUL = "#2A3D59";
@@ -80,29 +80,6 @@ function casarObservado(dados) {
           : null;
       return { ...d, observado };
     });
-}
-
-// Resumo previsto × observado nos horários em que há os dois (modo experimental)
-function ResumoComparacao({ dados }) {
-  const pares = casarObservado(dados).filter((d) => temValor(d.observado));
-  if (!pares.length) {
-    return (
-      <p style={{ margin: "0 4px 8px", fontSize: "12.5px", color: CINZA }}>
-        Ainda não há valores observados no período da previsão para comparar.
-      </p>
-    );
-  }
-  const erros = pares.map((d) => d.previsao - d.observado);
-  const vies = erros.reduce((s, e) => s + e, 0) / erros.length;
-  const rmse = Math.sqrt(erros.reduce((s, e) => s + e * e, 0) / erros.length);
-  return (
-    <p style={{ margin: "0 4px 8px", fontSize: "13px", color: AZUL, lineHeight: 1.5 }}>
-      {pares.length} {pares.length === 1 ? "horário comparado" : "horários comparados"} com o observado ·{" "}
-      <strong>
-        Viés (previsto − observado): {formatarDecimal(vies, true)} cm · RMSE: {formatarDecimal(rmse)} cm
-      </strong>
-    </p>
-  );
 }
 
 function TabelaNivel({ dados }) {
@@ -527,7 +504,6 @@ const PainelGraficoNivel = forwardRef(function PainelGraficoNivel(
       {dados.some((d) => temValor(d.previsao)) && (
         <>
           <TituloSecao>Previsto × observado</TituloSecao>
-          {modeloExperimental && <ResumoComparacao dados={dados} />}
           <TabelaNivel dados={dados} />
         </>
       )}
