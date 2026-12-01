@@ -66,26 +66,39 @@ export const CENARIOS = [
 
 /* ==================== EXPERIMENTAL ====================
    Terceira opção em "Natureza dos dados": previsões de nível por estação
-   geradas por modelos experimentais (CSVs em /data/exp3, um por estação).
+   geradas por modelos experimentais. Cada modelo tem uma pasta em
+   /data/previsoes_exp3 com uma subpasta por rodada (AAAAMMDDhhmm, UTC):
+     /data/previsoes_exp3/<pasta>/<rodada>/metadados_<rodada>.json
+     /data/previsoes_exp3/<pasta>/<rodada>/previsao_<SENSOR>_<rodada>.csv
+   (colunas data,horizonte_h,mediana_cm,q10_cm,...,q90_cm; SENSOR como em
+   SENSOR_POR_ID de LineChartNivel). O observado vem dos JSONs dos sensores.
    Não há campos no mapa, só os gráficos de nível das estações. */
 
 export const FONTE_EXPERIMENTAL = "experimental";
 
 export const ehExperimental = (fonteDados) => fonteDados === FONTE_EXPERIMENTAL;
 
-export const PASTA_EXPERIMENTAL = "/data/exp3";
+export const PASTA_EXPERIMENTAL = "/data/previsoes_exp3";
 
-// Modelos experimentais. `id` é o valor da coluna "preditor" dos CSVs.
-// Para tirar um modelo do ar (ex.: quando não estiver respondendo bem),
+// Busca da rodada mais recente: o navegador não lista pastas, então testa as
+// rodadas de hora em hora, da hora atual para trás, até esse limite
+const HORAS_BUSCA_RODADA = 72;
+const TESTES_SIMULTANEOS = 6;
+// Por quanto tempo reaproveitar a rodada encontrada antes de buscar de novo
+const VALIDADE_RODADA_MS = 10 * 60 * 1000;
+
+// Modelos experimentais (um botão por modelo no painel). `pasta` é a
+// subpasta de /data/previsoes_exp3 lida pelo botão. Para tirar um modelo do ar
+// (ex.: quando não estiver respondendo bem) ou enquanto não houver dados,
 // mude `disponivel` para false: ele continua listado no painel, mas não
 // pode ser selecionado.
 export const MODELOS_EXPERIMENTAIS = [
-  { id: "chronos2", rotulo: "Chronos 2", disponivel: false },
-  { id: "chronos2_zeroshot", rotulo: "Chronos 2 (zero-shot)", disponivel: false },
+  { id: "chronos2", rotulo: "Chronos 2", pasta: "chronos2_48h", disponivel: true },
+  { id: "tirex2", rotulo: "TiRex 2", pasta: "tirex2_48h", disponivel: true },
+  //{ id: "chronos2_zeroshot", rotulo: "Chronos 2 (zero-shot)", disponivel: false },
   { id: "moirai1", rotulo: "Moirai 1", disponivel: false },
-  { id: "moirai1_zeroshot", rotulo: "Moirai 1 (zero-shot)", disponivel: false },
-  { id: "timesfm3", rotulo: "TimesFM 3", disponivel: false },
-  { id: "tirex2", rotulo: "TiRex 2", disponivel: false }
+  //{ id: "moirai1_zeroshot", rotulo: "Moirai 1 (zero-shot)", disponivel: false },
+  { id: "timesfm3", rotulo: "TimesFM 3", disponivel: false }
 ];
 
 export const buscarModelo = (id) => MODELOS_EXPERIMENTAIS.find((m) => m.id === id);
@@ -94,18 +107,78 @@ export const buscarModelo = (id) => MODELOS_EXPERIMENTAIS.find((m) => m.id === i
 export const MODELO_EXPERIMENTAL_PADRAO =
   MODELOS_EXPERIMENTAIS.find((m) => m.disponivel)?.id ?? null;
 
-// CSV de cada estação (ID igual ao das estações de nível)
-export const ARQUIVO_EXPERIMENTAL_POR_ID = {
-  1: "resultados_5dias_sensor_1_CCMAR_exp3.csv",
-  2: "resultados_5dias_sensor_2_Sao_Lourenco_do_Sul_exp3.csv",
-  3: "resultados_5dias_sensor_3_Arambare_exp3.csv",
-  4: "resultados_5dias_sensor_4_Sao_Jose_do_Norte_exp3.csv",
-  5: "resultados_5dias_sensor_5_Itapua_exp3.csv",
-  6: "resultados_5dias_sensor_6_Tavares_exp3.csv"
+const pastaModelo = (idModelo) => {
+  const modelo = buscarModelo(idModelo);
+  return modelo?.disponivel && modelo.pasta ? `${PASTA_EXPERIMENTAL}/${modelo.pasta}` : null;
 };
 
-// Estações exibidas no mapa no modo experimental
-export const ESTACOES_EXPERIMENTAIS = Object.keys(ARQUIVO_EXPERIMENTAL_POR_ID).map(Number);
+// Caminho do CSV de previsão de um modelo/rodada para um sensor (null se o
+// modelo estiver indisponível ou sem pasta)
+export const caminhoExperimental = (idModelo, rodada, nomeSensor) => {
+  const pasta = pastaModelo(idModelo);
+  return pasta ? `${pasta}/${rodada}/previsao_${nomeSensor}_${rodada}.csv` : null;
+};
+
+const doisDigitos = (n) => String(n).padStart(2, "0");
+
+// Rodadas candidatas (AAAAMMDDhh00, UTC), da hora atual para trás
+function rodadasCandidatas() {
+  const agora = new Date();
+  agora.setUTCMinutes(0, 0, 0);
+  return Array.from({ length: HORAS_BUSCA_RODADA + 1 }, (_, i) => {
+    const d = new Date(agora.getTime() - i * 3600 * 1000);
+    return (
+      `${d.getUTCFullYear()}${doisDigitos(d.getUTCMonth() + 1)}${doisDigitos(d.getUTCDate())}` +
+      `${doisDigitos(d.getUTCHours())}00`
+    );
+  });
+}
+
+// Metadados da rodada, ou null se ela não existir. O servidor de
+// desenvolvimento devolve o index.html (status 200) para arquivo
+// inexistente, por isso a resposta precisa ser um JSON válido.
+const lerMetadados = (pasta, rodada) =>
+  fetch(`${pasta}/${rodada}/metadados_${rodada}.json`)
+    .then((res) => (res.ok ? res.json() : null))
+    .catch(() => null);
+
+const cacheRodadas = {};
+
+/**
+ * Rodada mais recente de um modelo: { rodada, metadados } ou null se nenhuma
+ * for encontrada nas últimas HORAS_BUSCA_RODADA horas. O resultado é
+ * reaproveitado por VALIDADE_RODADA_MS (todas as estações usam a mesma busca).
+ */
+export function buscarUltimaRodada(idModelo) {
+  const pasta = pastaModelo(idModelo);
+  if (!pasta) return Promise.resolve(null);
+
+  const emCache = cacheRodadas[idModelo];
+  if (emCache && Date.now() - emCache.em < VALIDADE_RODADA_MS) return emCache.promessa;
+
+  const promessa = (async () => {
+    const candidatas = rodadasCandidatas();
+    // Testa em lotes, do mais recente para o mais antigo: para no primeiro lote com rodada
+    for (let i = 0; i < candidatas.length; i += TESTES_SIMULTANEOS) {
+      const lote = candidatas.slice(i, i + TESTES_SIMULTANEOS);
+      const resultados = await Promise.all(lote.map((r) => lerMetadados(pasta, r)));
+      const k = resultados.findIndex(Boolean);
+      if (k >= 0) return { rodada: lote[k], metadados: resultados[k] };
+    }
+    return null;
+  })();
+
+  cacheRodadas[idModelo] = { em: Date.now(), promessa };
+  // Não guarda falha de rede/ausência: a próxima abertura tenta de novo
+  promessa.then((r) => {
+    if (!r) delete cacheRodadas[idModelo];
+  });
+  return promessa;
+}
+
+// Estações exibidas no mapa no modo experimental (IDs das estações de nível
+// com CSV nas pastas dos modelos)
+export const ESTACOES_EXPERIMENTAIS = [1, 2, 3, 4, 5, 6];
 
 export const buscarCenario =(fonteDados) => CENARIOS.find((c) => c.id === fonteDados);
 

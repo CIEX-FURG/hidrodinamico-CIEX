@@ -82,6 +82,29 @@ function casarObservado(dados) {
     });
 }
 
+// Resumo previsto × observado nos horários em que há os dois (modo experimental)
+function ResumoComparacao({ dados }) {
+  const pares = casarObservado(dados).filter((d) => temValor(d.observado));
+  if (!pares.length) {
+    return (
+      <p style={{ margin: "0 4px 8px", fontSize: "12.5px", color: CINZA }}>
+        Ainda não há valores observados no período da previsão para comparar.
+      </p>
+    );
+  }
+  const erros = pares.map((d) => d.previsao - d.observado);
+  const vies = erros.reduce((s, e) => s + e, 0) / erros.length;
+  const rmse = Math.sqrt(erros.reduce((s, e) => s + e * e, 0) / erros.length);
+  return (
+    <p style={{ margin: "0 4px 8px", fontSize: "13px", color: AZUL, lineHeight: 1.5 }}>
+      {pares.length} {pares.length === 1 ? "horário comparado" : "horários comparados"} com o observado ·{" "}
+      <strong>
+        Viés (previsto − observado): {formatarDecimal(vies, true)} cm · RMSE: {formatarDecimal(rmse)} cm
+      </strong>
+    </p>
+  );
+}
+
 function TabelaNivel({ dados }) {
   const linhas = casarObservado(dados);
 
@@ -319,7 +342,10 @@ function BotaoDispersao({ onClick }) {
  * Conteúdo da visão "Ver medidas de dispersão e detalhes". A moldura (card
  * central, overlay, animação) é o ModalCentral, aberto pela JanelaGrafico.
  */
-export function ConteudoDispersao({ estacao, titulo, metricas, isMobile, onFechar }) {
+export function ConteudoDispersao({ estacao, titulo, isMobile, onFechar }) {
+  // null enquanto carrega; false esconde a seção (sem dados para o intervalo)
+  const [intervaloDisponivel, setIntervaloDisponivel] = useState(null);
+
   return (
     <>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "12px" }}>
@@ -342,18 +368,39 @@ export function ConteudoDispersao({ estacao, titulo, metricas, isMobile, onFecha
         <BotaoFecharModal onClick={onFechar} />
       </div>
 
-      {/* O gráfico ocupa toda a altura que sobra no card central */}
-      <div style={{ flex: 1, minHeight: 0, marginTop: "8px" }}>
-        <ChartNivel estacaoSelecionada={estacao} titulo={titulo} ocultarCabecalho detalhado />
-      </div>
+      {/* Rolagem: gráfico de dispersão, explicação dos termos e, abaixo,
+          o gráfico do intervalo de confiança */}
+      <div className="rolagem-discreta" style={{ flex: 1, minHeight: 0, overflowY: "auto", marginTop: "8px" }}>
+        <div style={{ height: isMobile ? "300px" : "420px" }}>
+          <ChartNivel estacaoSelecionada={estacao} titulo={titulo} ocultarCabecalho detalhado />
+        </div>
 
-      <div style={{ padding: "4px 4px 0", fontSize: "13.5px", color: AZUL, lineHeight: 1.5, flexShrink: 0 }}>
-        <p style={{ margin: 0 }}>
-          Métricas calculadas com base em {metricas.n_pontos_comparados} valores comparados entre modelo e observação.
-        </p>
-        <p style={{ margin: 0, fontWeight: "700" }}>
-          Offset/viés: {formatarDecimal(metricas.offset_cm, true)} cm · RMSE: {formatarDecimal(metricas.rmse_cm)} cm
-        </p>
+        {/* Os valores já aparecem na legenda do gráfico: aqui só o significado de cada termo */}
+        <div style={{ padding: "4px 4px 0", fontSize: "13.5px", color: AZUL, lineHeight: 1.5 }}>
+          <p style={{ margin: 0 }}>
+            <strong>Offset:</strong> diferença entre valor de nível medido e previsto. Valor aplicado sobre o
+            resultado final da previsão.
+          </p>
+          <p style={{ margin: 0 }}>
+            <strong>RMSE:</strong> tamanho típico do erro da previsão em relação ao nível medido. Quanto menor, mais
+            confiável.
+          </p>
+        </div>
+
+        {intervaloDisponivel !== false && (
+          <>
+            <TituloSecao>Intervalo de confiança</TituloSecao>
+            <div style={{ height: isMobile ? "260px" : "340px" }}>
+              <ChartNivel
+                estacaoSelecionada={estacao}
+                titulo={`${titulo} · Intervalo de confiança`}
+                ocultarCabecalho
+                intervaloConfianca
+                onIntervaloDisponivel={setIntervaloDisponivel}
+              />
+            </div>
+          </>
+        )}
       </div>
     </>
   );
@@ -383,6 +430,7 @@ const PainelGraficoNivel = forwardRef(function PainelGraficoNivel(
   const [dados, setDados] = useState([]);
   const [atualizadoEm, setAtualizadoEm] = useState(null);
   const [metricas, setMetricas] = useState(null);
+  const [aviso, setAviso] = useState(null);
 
   return (
     <>
@@ -445,6 +493,23 @@ const PainelGraficoNivel = forwardRef(function PainelGraficoNivel(
         paddingRight: "6px"
       }}
     >
+      {modeloExperimental && aviso && (
+        <div
+          role="alert"
+          style={{
+            margin: "0 4px 8px",
+            padding: "6px 10px",
+            borderRadius: "8px",
+            fontSize: "12.5px",
+            fontWeight: "600",
+            color: COR_ERRO.paraMais.texto,
+            background: COR_ERRO.paraMais.fundo
+          }}
+        >
+          Atenção: {aviso}
+        </div>
+      )}
+
       <div style={{ height: `${alturaGrafico}px` }}>
         <ChartNivel
           ref={ref}
@@ -455,12 +520,14 @@ const PainelGraficoNivel = forwardRef(function PainelGraficoNivel(
           onDados={setDados}
           onAtualizadoEm={setAtualizadoEm}
           onMetricas={setMetricas}
+          onAviso={setAviso}
         />
       </div>
 
       {dados.some((d) => temValor(d.previsao)) && (
         <>
           <TituloSecao>Previsto × observado</TituloSecao>
+          {modeloExperimental && <ResumoComparacao dados={dados} />}
           <TabelaNivel dados={dados} />
         </>
       )}

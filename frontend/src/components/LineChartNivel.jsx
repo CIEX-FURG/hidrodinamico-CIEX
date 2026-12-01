@@ -16,11 +16,13 @@ import {
 import * as htmlToImage from "html-to-image";
 import useMediaQuery from "@mui/material/useMediaQuery";
 import { useTheme } from "@mui/material/styles";
+import { buscarModelo, buscarUltimaRodada, caminhoExperimental } from "./layers/camadas";
 import {
-  ARQUIVO_EXPERIMENTAL_POR_ID,
-  PASTA_EXPERIMENTAL,
-  buscarModelo,
-} from "./layers/camadas";
+  HORA_EM_MS,
+  NIVEL_CONFIANCA,
+  calcularIntervaloPorHorizonte,
+  intervaloNoHorizonte,
+} from "./intervaloConfianca";
 
 // =====================================================================
 // CONSTANTES / MAPAS DE CONFIGURAÇÃO DAS ESTAÇÕES
@@ -79,52 +81,52 @@ function lerCsvPrevisao(texto) {
     .map((c) => ({ data: c[iData], valor: c[iValor] === "" ? null : Number(c[iValor]) }));
 }
 
-// CSV experimental (timestamp,rodada_tag,config_covariavel,preditor,previsto,observado,diferenca).
-// Filtra o modelo pela coluna "preditor"; "previsto" já está em cm. As rodadas
-// (a cada 12 h, horizonte de 24 h) se sobrepõem: em cada horário vale a rodada
-// mais recente. O observado também vem da planilha (igual para todos os
-// modelos e rodadas). Retorna a série prevista, a observada e a tag da
-// rodada mais recente.
-function lerCsvExperimental(texto, modelo) {
+// CSV experimental de um modelo/estação
+// (data,horizonte_h,mediana_cm,q10_cm,...,q90_cm). Usa a mediana, já em cm,
+// e os quantis q10/q90 como intervalo de 80 % (quando existirem).
+// Retorna a série prevista e o início da rodada (primeiro horário menos o seu
+// horizonte), no formato aceito por formatarAtualizacao.
+function lerCsvExperimental(texto) {
   const [cabecalho, ...linhas] = texto.trim().split(/\r?\n/);
   const colunas = cabecalho.split(",");
-  const i = (nome) => colunas.indexOf(nome);
-  const [iData, iRodada, iPreditor, iPrevisto, iObservado] = [
-    i("timestamp"),
-    i("rodada_tag"),
-    i("preditor"),
-    i("previsto"),
-    i("observado"),
-  ];
+  const [iData, iHorizonte, iMediana, iQ10, iQ90] = [
+    "data",
+    "horizonte_h",
+    "mediana_cm",
+    "q10_cm",
+    "q90_cm",
+  ].map((n) => colunas.indexOf(n));
+  if (iData < 0 || iMediana < 0) return { serie: [], inicioRodada: null };
 
-  const porHorario = {};
-  const observadoPorHorario = {};
-  let ultimaRodada = null;
+  const numero = (c, i) => (i >= 0 && c[i] !== undefined && c[i] !== "" ? Number(c[i]) : null);
+
+  const serie = [];
+  let primeira = null;
   for (const linha of linhas) {
     const c = linha.split(",");
-    if (c[iObservado] !== undefined && c[iObservado] !== "" && !(c[iData] in observadoPorHorario)) {
-      observadoPorHorario[c[iData]] = { data: c[iData], valor: Number(c[iObservado]) };
-    }
-    if (c[iPreditor] !== modelo || c[iPrevisto] === "") continue;
-    const rodada = c[iRodada];
-    if (!ultimaRodada || rodada > ultimaRodada) ultimaRodada = rodada;
-    const atual = porHorario[c[iData]];
-    if (!atual || rodada > atual.rodada) {
-      porHorario[c[iData]] = { data: c[iData], valor: Number(c[iPrevisto]), rodada };
+    if (!c[iData] || c[iMediana] === undefined || c[iMediana] === "") continue;
+    const [q10, q90] = [numero(c, iQ10), numero(c, iQ90)];
+    serie.push({
+      data: c[iData],
+      valor: Number(c[iMediana]),
+      ...(q10 !== null && q90 !== null ? { inferior: Math.min(q10, q90), superior: Math.max(q10, q90) } : {}),
+    });
+    const horizonte = iHorizonte >= 0 ? Number(c[iHorizonte]) : NaN;
+    if (!isNaN(horizonte) && (!primeira || horizonte < primeira.horizonte)) {
+      primeira = { data: c[iData], horizonte };
     }
   }
-  return {
-    serie: Object.values(porHorario),
-    observado: Object.values(observadoPorHorario).sort((a, b) => (a.data < b.data ? -1 : 1)),
-    ultimaRodada,
-  };
+  return { serie, inicioRodada: primeira ? subtrairHoras(primeira.data, primeira.horizonte) : null };
 }
 
-// "20261116T054342" → "2026-11-16T05:43" (formato aceito por formatarAtualizacao)
-const rodadaParaData = (tag) =>
-  /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})/.test(tag ?? "")
-    ? tag.replace(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2}).*/, "$1-$2-$3T$4:$5")
-    : null;
+// "2026-11-30T17:30:00Z", 0.5 → "2026-11-30T17:00" (mantém o horário do
+// arquivo, como nas demais datas do gráfico)
+function subtrairHoras(texto, horas) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/.exec(texto ?? "");
+  if (!m) return null;
+  const [, a, mes, d, h, min] = m.map(Number);
+  return new Date(Date.UTC(a, mes - 1, d, h, min) - horas * 3600 * 1000).toISOString().slice(0, 16);
+}
 
 const MESES = ["jan.", "fev.", "mar.", "abr.", "mai.", "jun.", "jul.", "ago.", "set.", "out.", "nov.", "dez."];
 
@@ -145,6 +147,20 @@ export const caminhoHistorico = (nomeSensor, dataRef) => {
   const referencia = `${dataRef}${HORA_HISTORICO}`; // dataRef: AAAAMMDD
   return `/data/historico/${referencia}/time_series_${nomeSensor}_${referencia}.csv`;
 };
+
+// Rodadas do histórico usadas no intervalo de confiança: hoje e os dias
+// anteriores (o pipeline guarda 8 dias — DIAS_RETENCAO_CSV em prev_estacoes)
+const DIAS_INTERVALO_CONFIANCA = 8;
+
+// Hoje e os n − 1 dias anteriores, no formato AAAAMMDD
+function diasAnteriores(n) {
+  const hoje = new Date();
+  const dois = (v) => String(v).padStart(2, "0");
+  return Array.from({ length: n }, (_, i) => {
+    const d = new Date(hoje.getFullYear(), hoje.getMonth(), hoje.getDate() - i);
+    return `${d.getFullYear()}${dois(d.getMonth() + 1)}${dois(d.getDate())}`;
+  });
+}
 
 // Valores exibidos na visão detalhada: 1 casa decimal, vírgula como separador.
 // sinal: força "+" nos positivos (ex.: offset)
@@ -187,7 +203,10 @@ const ChartNivel = forwardRef(function ChartNivel(
     onDados,
     onAtualizadoEm,
     onMetricas,
-    detalhado = false
+    onAviso,
+    detalhado = false,
+    intervaloConfianca = false,
+    onIntervaloDisponivel
   },
   ref
 ) {
@@ -198,6 +217,9 @@ const ChartNivel = forwardRef(function ChartNivel(
   const [data, setData] = useState([]);
   const [loading, setLoading] = useState(false);
   const [erroMedio, setErroMedio] = useState(null);
+  // Faixa em torno da previsão: "intervalo" (80 %, cresce com o horizonte),
+  // "erro" (±erro médio constante) ou null
+  const [tipoFaixa, setTipoFaixa] = useState(null);
   const [semPrevisao, setSemPrevisao] = useState(false);
   const [atualizadoEm, setAtualizadoEm] = useState(null);
   const [offset, setOffset] = useState(null);
@@ -216,6 +238,9 @@ const ChartNivel = forwardRef(function ChartNivel(
     ? `Previsão - ${buscarModelo(modeloExperimental)?.rotulo ?? modeloExperimental}`
     : "Previsão";
   const LIMIAR_GAP_OBSERVADO_MS = 2 * 60 * 60 * 1000; // 2 horas
+  // Experimental: observado exibido antes do início da previsão, para
+  // comparar a continuidade da série com a rodada
+  const JANELA_OBSERVADO_EXPERIMENTAL_MS = 48 * 60 * 60 * 1000;
 
   // ---------------------------------------------------------------------
   // EIXO X (tempo) — domínio baseado no range de datas com previsão
@@ -236,6 +261,15 @@ const ChartNivel = forwardRef(function ChartNivel(
 
     if (timestampsPrevisao.length === 0) {
       return ["auto", "auto"];
+    }
+
+    // Experimental: começa no observado anterior à rodada (os dados já vêm
+    // limitados a JANELA_OBSERVADO_EXPERIMENTAL_MS antes da previsão)
+    if (modeloExperimental) {
+      return [
+        Math.min(data[0].timestamp, ...timestampsPrevisao),
+        Math.max(...timestampsPrevisao),
+      ];
     }
 
     return [Math.min(...timestampsPrevisao), Math.max(...timestampsPrevisao)];
@@ -278,6 +312,8 @@ const ChartNivel = forwardRef(function ChartNivel(
         item.observado,
         item.observadoHidrosens,
         item.previsao,
+        // O intervalo de confiança entra na escala (se abre bastante no fim do horizonte)
+        ...(intervaloConfianca ? [item.previsaoMin, item.previsaoMax] : []),
         // Na visão detalhada a cota vira área de fundo e não entra na escala;
         // entram o modelo sem correção e a faixa de ±RMSE
         ...(detalhado
@@ -424,25 +460,31 @@ const ChartNivel = forwardRef(function ChartNivel(
     setLoading(true);
     setSemPrevisao(false);
 
-    // Modo experimental: previsão do modelo escolhido, a partir do CSV da estação
-    const arquivoExperimental = modeloExperimental
-      ? ARQUIVO_EXPERIMENTAL_POR_ID[estacaoSelecionada.id]
-      : null;
+    // Modo experimental: previsão da rodada mais recente do modelo escolhido
     let rodadaExperimental = null;
-    let observadoExperimental = [];
+    let avisoExperimental = null;
 
     const carregarPrevisao = modeloExperimental
-      ? (arquivoExperimental
-          ? fetch(`${PASTA_EXPERIMENTAL}/${arquivoExperimental}`).then((res) => {
-              if (!res.ok) throw new Error("Previsão experimental não encontrada");
-              return res.text();
-            })
-          : Promise.reject(new Error("Estação sem previsão experimental"))
-        )
+      ? buscarUltimaRodada(modeloExperimental)
+          .then((encontrada) => {
+            if (!encontrada) throw new Error("Nenhuma rodada experimental encontrada");
+            const { rodada, metadados } = encontrada;
+            // Início da rodada ("2026-11-30T17:00:00Z", UTC como a coluna data)
+            rodadaExperimental = metadados?.origem_utc ?? null;
+            avisoExperimental =
+              Object.values(metadados?.estacoes ?? {}).find((e) => e?.estacao === nomeSensor)
+                ?.aviso ?? null;
+            return fetch(caminhoExperimental(modeloExperimental, rodada, nomeSensor));
+          })
+          .then((res) => {
+            if (!res.ok) throw new Error("Previsão experimental não encontrada");
+            return res.text();
+          })
           .then((texto) => {
-            const { serie, observado, ultimaRodada } = lerCsvExperimental(texto, modeloExperimental);
-            rodadaExperimental = ultimaRodada;
-            observadoExperimental = observado;
+            // Servidor pode devolver o index.html (SPA) para arquivo inexistente
+            if (/^\s*</.test(texto)) throw new Error("Previsão experimental não encontrada");
+            const { serie, inicioRodada } = lerCsvExperimental(texto);
+            rodadaExperimental = rodadaExperimental ?? inicioRodada;
             return serie.length ? serie : null;
           })
           .catch(() => null)
@@ -458,13 +500,26 @@ const ChartNivel = forwardRef(function ChartNivel(
           .then((res) => res.json())
           .catch(() => []);
 
+    // Intervalo de confiança por horizonte: só na previsão atual do TELEMAC
+    // (as experimentais trazem os próprios quantis; o detalhado usa ±RMSE)
+    const usaIntervaloHistorico =
+      intervaloConfianca && !modeloExperimental && !dataHistorico && !detalhado;
+    const carregarRodadasPassadas = usaIntervaloHistorico
+      ? Promise.all(
+          diasAnteriores(DIAS_INTERVALO_CONFIANCA).map((dia) =>
+            fetch(caminhoHistorico(nomeSensor, dia))
+              .then((res) => (res.ok ? res.text() : null))
+              // Servidor pode devolver o index.html (SPA) para arquivo inexistente
+              .then((texto) => (texto && !/^\s*</.test(texto) ? lerCsvPrevisao(texto) : null))
+              .catch(() => null)
+          )
+        ).then((rodadas) => rodadas.filter(Boolean))
+      : Promise.resolve([]);
+
     Promise.all([
-      // No modo experimental o observado vem da própria planilha (ver abaixo)
-      modeloExperimental
-        ? Promise.resolve([])
-        : fetch(`/data/observado_sensor_${nomeSensor}.json`)
-            .then((res) => res.json())
-            .catch(() => []),
+      fetch(`/data/observado_sensor_${nomeSensor}.json`)
+        .then((res) => res.json())
+        .catch(() => []),
       carregarPrevisao,
       fetch(`/data/correcao_niveis.json`)
         .then((res) => res.json())
@@ -475,14 +530,18 @@ const ChartNivel = forwardRef(function ChartNivel(
             .then((res) => res.json())
             .catch(() => [])
         : Promise.resolve([]),
+      carregarRodadasPassadas,
     ])
-      .then(([jsonObservado, jsonPrevisao, jsonCorrecao, jsonHidrosens]) => {
+      .then(([jsonObservado, jsonPrevisao, jsonCorrecao, jsonHidrosens, rodadasPassadas]) => {
         // Métricas de validação: só valem para a previsão atual do TELEMAC
         const metricas =
           dataHistorico || modeloExperimental ? null : jsonCorrecao[nomeSensor] ?? null;
         onMetricas?.(metricas);
+        // Aviso da estação nos metadados da rodada experimental (ex.: sensor travado)
+        onAviso?.(avisoExperimental);
 
         if (jsonPrevisao === null) {
+          if (intervaloConfianca) onIntervaloDisponivel?.(false);
           setSemPrevisao(true);
           setData([]);
           onDados?.([]);
@@ -493,9 +552,9 @@ const ChartNivel = forwardRef(function ChartNivel(
         const mapaAgrupado = {};
 
         // --- Data da última atualização (não se aplica às previsões do histórico) ---
-        // No modo experimental, usa a rodada mais recente do modelo
+        // No modo experimental, usa o início da rodada do modelo
         const atualizacao = modeloExperimental
-          ? formatarAtualizacao(rodadaParaData(rodadaExperimental))
+          ? formatarAtualizacao(rodadaExperimental)
           : dataHistorico
           ? null
           : formatarAtualizacao(jsonCorrecao.gerado_em);
@@ -530,9 +589,7 @@ const ChartNivel = forwardRef(function ChartNivel(
         };
 
         // --- Insere os pontos observados (CIEX) no mapa agrupado por timestamp ---
-        // (no modo experimental, os da planilha do modelo)
-        const listaObservado = modeloExperimental ? observadoExperimental : jsonObservado;
-        listaObservado.forEach((item) => {
+        jsonObservado.forEach((item) => {
           const ts = obterTimestamp(item.data);
           if (!ts) return;
 
@@ -582,30 +639,110 @@ const ChartNivel = forwardRef(function ChartNivel(
               ? Number((item.valor * fatorCm).toFixed(1))
               : null;
 
+          // Quantis do modelo experimental (intervalo de 80 %), já em cm
+          const quantis =
+            item.inferior !== undefined
+              ? { previsaoInferior: item.inferior, previsaoSuperior: item.superior }
+              : {};
+
           if (mapaAgrupado[ts]) {
-            mapaAgrupado[ts].previsao = valorEmCentimetros;
+            Object.assign(mapaAgrupado[ts], { previsao: valorEmCentimetros, ...quantis });
           } else {
             mapaAgrupado[ts] = {
               timestamp: ts,
               dataOriginal: item.data,
               observado: null,
               previsao: valorEmCentimetros,
+              ...quantis,
             };
           }
         });
 
-        // --- Monta a lista final ordenada, calculando a faixa de erro (min/max) ---
+        // --- Intervalo de confiança do TELEMAC: erros das rodadas passadas por
+        //     horizonte (ver intervaloConfianca.js) ---
+        const rodadasEmCm = rodadasPassadas
+          .map((rodada) =>
+            rodada
+              .map((p) => ({ ts: obterTimestamp(p.data), valor: p.valor === null ? NaN : p.valor * 100 }))
+              .filter((p) => p.ts)
+              .sort((a, b) => a.ts - b.ts)
+          )
+          .filter((rodada) => rodada.length);
+        const tabelaIntervalo = usaIntervaloHistorico
+          ? calcularIntervaloPorHorizonte(
+              rodadasEmCm,
+              jsonObservado.map((o) => ({ ts: obterTimestamp(o.data), valor: Number(o.valor) }))
+            )
+          : null;
+
+        // Experimental: descarta o observado anterior à janela antes da previsão
+        // (também não entra na escala do eixo Y)
+        const tsPrevisao = Object.values(mapaAgrupado)
+          .filter((i) => i.previsao !== null && i.previsao !== undefined)
+          .map((i) => i.timestamp);
+        const inicioJanela =
+          modeloExperimental && tsPrevisao.length
+            ? Math.min(...tsPrevisao) - JANELA_OBSERVADO_EXPERIMENTAL_MS
+            : -Infinity;
+
+        // Faixa em torno da previsão:
+        // - gráfico do intervalo de confiança: intervalo de 80 % (quantis do
+        //   experimental ou empírico do TELEMAC); sem ele, nenhuma faixa
+        // - demais gráficos: ±erro médio (±RMSE no detalhado), como antes
+        const temQuantis =
+          intervaloConfianca &&
+          Object.values(mapaAgrupado).some((i) => i.previsaoInferior !== undefined);
+        // Início da rodada atual. O time_serie do TELEMAC guarda também as
+        // previsões anteriores ao início da rodada, então o primeiro ponto não
+        // serve: usa a rodada do histórico que termina junto com a previsão
+        // atual; sem ela, o fim da previsão menos a duração de uma rodada.
+        const inicioPrevisao = (() => {
+          if (!tsPrevisao.length) return null;
+          const fim = Math.max(...tsPrevisao);
+          const atual = rodadasEmCm.find(
+            (r) => Math.abs(r[r.length - 1].ts - fim) <= HORA_EM_MS
+          );
+          if (atual) return atual[0].ts;
+          const duracao = Math.max(0, ...rodadasEmCm.map((r) => r[r.length - 1].ts - r[0].ts));
+          return duracao ? fim - duracao : Math.min(...tsPrevisao);
+        })();
+        if (intervaloConfianca) onIntervaloDisponivel?.(Boolean(temQuantis || tabelaIntervalo));
+        setTipoFaixa(
+          intervaloConfianca
+            ? temQuantis || tabelaIntervalo
+              ? "intervalo"
+              : null
+            : erro !== undefined && erro !== null
+            ? "erro"
+            : null
+        );
+
+        // --- Monta a lista final ordenada, calculando a faixa (min/max) ---
         const listaUnificada = Object.values(mapaAgrupado)
+          .filter((item) => item.timestamp >= inicioJanela)
           .sort((a, b) => a.timestamp - b.timestamp)
           .map((item) => {
             const temPrevisao = item.previsao !== null && item.previsao !== undefined;
             const temErro = erro !== undefined && erro !== null;
 
-            const previsaoMin =
-              temPrevisao && temErro ? Number((item.previsao - erro).toFixed(1)) : null;
-
-            const previsaoMax =
-              temPrevisao && temErro ? Number((item.previsao + erro).toFixed(1)) : null;
+            let previsaoMin = null;
+            let previsaoMax = null;
+            if (intervaloConfianca) {
+              if (temPrevisao && temQuantis && item.previsaoInferior !== undefined) {
+                previsaoMin = item.previsaoInferior;
+                previsaoMax = item.previsaoSuperior;
+              } else if (temPrevisao && tabelaIntervalo && item.timestamp >= inicioPrevisao) {
+                // observado = previsto − erro → [previsto − P90, previsto − P10]
+                // (só a partir do início da rodada atual)
+                const h = (item.timestamp - inicioPrevisao) / HORA_EM_MS;
+                const { inferior, superior } = intervaloNoHorizonte(tabelaIntervalo, h);
+                previsaoMin = Number((item.previsao - superior).toFixed(1));
+                previsaoMax = Number((item.previsao - inferior).toFixed(1));
+              }
+            } else if (temPrevisao && temErro) {
+              previsaoMin = Number((item.previsao - erro).toFixed(1));
+              previsaoMax = Number((item.previsao + erro).toFixed(1));
+            }
 
             return {
               ...item,
@@ -667,9 +804,21 @@ const ChartNivel = forwardRef(function ChartNivel(
       })
       .catch((error) => {
         console.error("Erro geral na unificação das séries:", error);
+        if (intervaloConfianca) onIntervaloDisponivel?.(false);
         setLoading(false);
       });
-  }, [estacaoSelecionada, dataHistorico, modeloExperimental, detalhado, onDados, onAtualizadoEm, onMetricas]);
+  }, [
+    estacaoSelecionada,
+    dataHistorico,
+    modeloExperimental,
+    detalhado,
+    intervaloConfianca,
+    onIntervaloDisponivel,
+    onDados,
+    onAtualizadoEm,
+    onMetricas,
+    onAviso,
+  ]);
 
   // ---------------------------------------------------------------------
   // RENDER — estado de carregamento
@@ -711,6 +860,10 @@ const ChartNivel = forwardRef(function ChartNivel(
       </div>
     );
   }
+
+  // Gráfico do intervalo sem dados para calculá-lo: não exibe nada (o pai
+  // esconde a seção via onIntervaloDisponivel)
+  if (intervaloConfianca && tipoFaixa !== "intervalo") return null;
 
   // ---------------------------------------------------------------------
   // RENDER — gráfico principal
@@ -876,12 +1029,21 @@ const ChartNivel = forwardRef(function ChartNivel(
                       </p>
                     )}
 
-                    {erroMedio !== null && (
-                      <p style={{ margin: 0, color: "#999" }}>
-                        {detalhado
-                          ? `± ${formatarDecimal(erroMedio)} cm (RMSE)`
-                          : `± ${erroMedio} cm de margem de erro`}
+                    {tipoFaixa === "intervalo" && payload[0]?.payload?.previsaoMin != null ? (
+                      <p style={{ margin: 0, color: "#666" }}>
+                        {`Intervalo de ${NIVEL_CONFIANCA} %: ${formatarDecimal(
+                          payload[0].payload.previsaoMin
+                        )} a ${formatarDecimal(payload[0].payload.previsaoMax)} cm`}
                       </p>
+                    ) : (
+                      tipoFaixa === "erro" &&
+                      erroMedio !== null && (
+                        <p style={{ margin: 0, color: "#999" }}>
+                          {detalhado
+                            ? `± ${formatarDecimal(erroMedio)} cm (RMSE)`
+                            : `± ${erroMedio} cm de margem de erro`}
+                        </p>
+                      )
                     )}
                   </div>
                 );
@@ -911,7 +1073,9 @@ const ChartNivel = forwardRef(function ChartNivel(
                         },
                       ]
                     : []),
-                  ...(erroMedio !== null
+                  ...(tipoFaixa === "intervalo"
+                    ? [{ label: `Intervalo de confiança (${NIVEL_CONFIANCA} %)`, color: "#2A3D59", shape: "area" }]
+                    : tipoFaixa === "erro" && erroMedio !== null
                     ? [
                         {
                           label: detalhado
@@ -1001,7 +1165,8 @@ const ChartNivel = forwardRef(function ChartNivel(
                 (o domínio é fixo e a área vermelha vai até o topo dele) */}
             {detalhado && cotaInundacao !== null && (
               <ReferenceArea
-                y1={0}
+                // Começa no 0 ou, se o eixo Y tiver parte negativa, na base do eixo
+                y1={Math.min(0, dominioY[0])}
                 y2={Math.min(limiteNormal, dominioY[1])}
                 fill={COR_AREA_NORMAL}
                 fillOpacity={OPACIDADE_AREA_COTA}
@@ -1083,14 +1248,24 @@ const ChartNivel = forwardRef(function ChartNivel(
               />
             )}
 
-            {/* Área: faixa de erro em torno da previsão (±MAE no card, ±RMSE no detalhado) */}
+            {/* Área: faixa em torno da previsão — intervalo de confiança (80 %,
+                abre com o horizonte, no azul da previsão) ou ±MAE/±RMSE constante */}
             <Area
               type="monotone"
               dataKey="faixaErro"
-              name={detalhado ? "Faixa de erro" : "Erro médio"}
-              stroke="none"
-              fill="#808080"
-              fillOpacity={0.25}
+              name={
+                tipoFaixa === "intervalo"
+                  ? `Intervalo de confiança (${NIVEL_CONFIANCA} %)`
+                  : detalhado
+                  ? "Faixa de erro"
+                  : "Erro médio"
+              }
+              stroke={tipoFaixa === "intervalo" ? "#2A3D59" : "none"}
+              strokeOpacity={0.35}
+              strokeWidth={1}
+              strokeDasharray={tipoFaixa === "intervalo" ? "3 3" : undefined}
+              fill={tipoFaixa === "intervalo" ? "#2A3D59" : "#808080"}
+              fillOpacity={tipoFaixa === "intervalo" ? 0.15 : 0.25}
               legendType="rect"
               connectNulls={true}
               isAnimationActive={false}
