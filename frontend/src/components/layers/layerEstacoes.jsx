@@ -6,7 +6,7 @@ import { useTheme } from "@mui/material/styles";
 const STATIONS = [
   { id: 1, nome: "FURG - CCMAR", latitude: -32.02738, longitude: -52.10208 },
   { id: 2, nome: "São Lourenço do Sul", latitude: -31.36905, longitude: -51.96128 },
-  // { id: 3, nome: "Arambaré", latitude: -30.90649, longitude: -51.49224 },
+  { id: 3, nome: "Arambaré", latitude: -30.90649, longitude: -51.49224 },
   { id: 4, nome: "São José do Norte", latitude: -32.01310, longitude: -52.04398 },
   { id: 5, nome: "Itapuã", latitude: -30.38512, longitude: -51.05926 },
   // { id: 6, nome: "Tavares", latitude: -31.28002, longitude: -51.15804 },
